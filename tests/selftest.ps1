@@ -103,6 +103,18 @@ Check 'win-bad'  ([string](Test-PortalWindow 'no window here')) ''
 Write-Host 'Protect-Secret'
 Check 'secret' (Protect-Secret 'user=test-user pass=test-pass') 'user=*** pass=***'
 
+Write-Host 'Get-WebProbeKind'
+Check 'wp-ok'       (Get-WebProbeKind -CurlExit 0 -HttpCode 200) 'Ok'
+Check 'wp-302'      (Get-WebProbeKind -CurlExit 0 -HttpCode 302) 'Ok'
+Check 'wp-http'     (Get-WebProbeKind -CurlExit 0 -HttpCode 404) 'Http'
+Check 'wp-dns'      (Get-WebProbeKind -CurlExit 6 -HttpCode 0)   'Dns'
+Check 'wp-timeout'  (Get-WebProbeKind -CurlExit 28 -HttpCode 0)  'Timeout'
+Check 'wp-refused'  (Get-WebProbeKind -CurlExit 7 -HttpCode 0)   'Refused'
+Check 'wp-tls'      (Get-WebProbeKind -CurlExit 35 -HttpCode 0)  'Tls'
+
+Write-Host 'Get-NextDelay (NoGateway must not trigger renew)'
+Check 'nd-gw' (Get-NextDelay 'NoGateway' 1) 15
+
 Write-Host ''
 if ($fail -eq 0) {
     Write-Host ("ALL TESTS PASSED ({0})" -f $pass) -ForegroundColor Green

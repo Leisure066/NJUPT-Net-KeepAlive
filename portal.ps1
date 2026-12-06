@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #
-# 1.4.0 note: this file is intentionally 100% ASCII. Windows PowerShell 5.1
+# 1.4.1 note: this file is intentionally 100% ASCII. Windows PowerShell 5.1
 # reads .ps1 files as ANSI unless a BOM is present, so any Chinese literal in
 # the source would be decoded incorrectly on a GBK system. Portal reply
 # messages are therefore matched with \uXXXX escapes, which the .NET regex
@@ -11,12 +11,13 @@ param(
     [switch]$DebugMode,
     [switch]$ProbeOnly,
     [switch]$ForceLogin,
-    [switch]$ForceHttpProbe
+    [switch]$ForceHttpProbe,
+    [switch]$NoRepair
 )
 
 $ErrorActionPreference = 'Continue'
 
-$script:KeepAliveVersion     = '1.4.0'
+$script:KeepAliveVersion     = '1.4.1'
 $script:LogFile              = Join-Path $PSScriptRoot 'keepalive.log'
 $script:PortalCacheFile      = Join-Path $PSScriptRoot 'portal.cache.json'
 $script:FailCount            = 0
@@ -30,6 +31,10 @@ $script:WlanCache            = $null
 $script:WlanCacheAt          = [datetime]::MinValue
 $script:LastPortalSettings   = $null
 $script:HaveLoggedIn         = $false
+$script:LastConnectAt        = $null
+$script:LastRenewAt          = $null
+$script:LastLoginAt          = $null
+$script:LoginOkStreak        = 0
 
 # --------------------------------------------------------------------------
 # logging
@@ -263,24 +268,69 @@ function Test-TcpPort([string]$Address, [int]$Port, [int]$TimeoutMs = 1000) {
     }
 }
 
-function Test-HttpInternet([int]$TimeoutSec = 3) {
-    $targets = @(
-        'http://www.msftconnecttest.com/connecttest.txt',
-        'http://connect.rom.miui.com/generate_204',
-        'http://wifi.vivo.com.cn/generate_204'
-    )
-    foreach ($uri in $targets) {
-        try {
-            $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
-            if ($r.StatusCode -eq 204) { return $true }
-            if ($r.StatusCode -eq 200 -and $r.Content -and $r.Content.Trim() -eq 'Microsoft Connect Test') { return $true }
-        } catch { }
+function Get-WebProbeKind([int]$CurlExit, [int]$HttpCode) {
+    if ($CurlExit -eq 0) {
+        if ($HttpCode -ge 200 -and $HttpCode -lt 400) { return 'Ok' }
+        return 'Http'
     }
-    return $false
+    switch ($CurlExit) {
+        6  { return 'Dns' }
+        7  { return 'Refused' }
+        28 { return 'Timeout' }
+        35 { return 'Tls' }
+        52 { return 'Empty' }
+        60 { return 'Tls' }
+        default { return 'Other' }
+    }
+}
+
+function Test-WebAlive {
+    param([int]$TimeoutSec = 4)
+
+    # Deliberately avoids www.msftconnecttest.com: campus networks whitelist it
+    # for NCSI, so it answers "200 + Microsoft Connect Test" even while the
+    # device is still unauthenticated. Only ordinary HTTPS sites are used.
+    $targets = @(
+        'https://www.baidu.com/',
+        'https://www.qq.com/',
+        'https://www.aliyun.com/'
+    )
+
+    $last = [pscustomobject]@{ Ok = $false; Kind = 'Other'; Url = ''; Http = 0; CurlExit = -1; ElapsedMs = 0 }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    foreach ($uri in $targets) {
+        $tmp = Join-Path $env:TEMP ('probe-' + [guid]::NewGuid().ToString('N') + '.out')
+        try {
+            $curlArgs = @('--noproxy', '*', '-k', '-sS', '--connect-timeout', '2',
+                          '-m', "$TimeoutSec", '-o', $tmp, '-w', '%{http_code}', $uri)
+            $r = Invoke-Native -FilePath 'curl.exe' -Arguments $curlArgs -TimeoutSec ($TimeoutSec + 3)
+            $http = 0
+            if ($r.StdOut) { [void][int]::TryParse($r.StdOut.Trim(), [ref]$http) }
+            $kind = Get-WebProbeKind -CurlExit $r.ExitCode -HttpCode $http
+            $last = [pscustomobject]@{
+                Ok = ($kind -eq 'Ok'); Kind = $kind; Url = $uri
+                Http = $http; CurlExit = $r.ExitCode; ElapsedMs = $r.DurationMs
+            }
+            if ($last.Ok) {
+                $sw.Stop(); $last.ElapsedMs = [int]$sw.ElapsedMilliseconds
+                return $last
+            }
+        } catch {
+            $last = [pscustomobject]@{ Ok = $false; Kind = 'Other'; Url = $uri; Http = 0; CurlExit = -1; ElapsedMs = [int]$sw.ElapsedMilliseconds }
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    $sw.Stop()
+    $last.ElapsedMs = [int]$sw.ElapsedMilliseconds
+    return $last
 }
 
 function Test-NlmOnline {
     if ($ForceHttpProbe) { return $false }
+    if ($script:NlmSuspectUntil -and (Get-Date) -lt $script:NlmSuspectUntil) { return $false }
     try {
         $nlm = New-Object -ComObject NetworkListManager
         $v = $nlm.IsConnectedToInternet
@@ -394,11 +444,16 @@ function Get-NetSnapshot {
         return $snap
     }
 
-    # 3. NLM said offline: confirm with a real request so a broken NCSI does
-    #    not make us log in over and over again.
-    if (Test-HttpInternet 3) {
-        $script:NlmSuspectUntil = (Get-Date).AddMinutes(5)
-        Write-Log '[net] NLM reported offline but HTTP probe succeeded; trusting HTTP for 5m'
+    # 3. probe an ordinary HTTPS site. www.msftconnecttest.com is deliberately
+    #    not used here: campus networks whitelist it for NCSI, so it answers
+    #    200 even while the device is still unauthenticated.
+    $web = Test-WebAlive -TimeoutSec ([int](Get-Cfg 'ProbeTimeoutSeconds' 4))
+    $snap.Detail = 'web:' + $web.Kind
+    if ($web.Ok) {
+        if (-not $script:NlmSuspectUntil -or (Get-Date) -gt $script:NlmSuspectUntil) {
+            $script:NlmSuspectUntil = (Get-Date).AddMinutes(5)
+            Write-Log ('[net] NLM=offline but {0} answered {1}; trusting probe for 5m' -f $web.Url, $web.Http)
+        }
         $snap.State      = 'Online'
         $snap.Internet   = $true
         $snap.DurationMs = $sw.ElapsedMilliseconds
@@ -413,7 +468,7 @@ function Get-NetSnapshot {
         return $snap
     }
 
-    # 5. portal unreachable: gateway decides between "no L3" and "portal down"
+    # 5. portal unreachable: the gateway only decides the label, never the action
     if (-not (Test-PingAddress $gw 1000)) {
         $snap.State = 'NoGateway'
     } else {
@@ -454,8 +509,19 @@ function Invoke-WifiRepair {
 
     $ssid      = [string]$Config.SSID
     $ifaceName = Get-WlanInterfaceName
+    $now       = Get-Date
 
     if ($Level -eq 'Connect') {
+        $cooldown = [int](Get-Cfg 'ConnectCooldownSeconds' 60)
+        if ($script:LastConnectAt) {
+            $left = $cooldown - ($now - $script:LastConnectAt).TotalSeconds
+            if ($left -gt 0) {
+                Write-Log ('[wifi] connect skipped, cooldown {0}s left' -f [int]$left)
+                return $false
+            }
+        }
+        $script:LastConnectAt = $now
+
         $before = Get-WlanInfo -NoCache
         if ($before.Ok -and -not $before.Ssid -and $script:HaveLoggedIn) {
             $r0 = Invoke-Native -FilePath 'netsh.exe' -RawArguments ('wlan disconnect interface="{0}"' -f $ifaceName) -TimeoutSec 8
@@ -482,18 +548,29 @@ function Invoke-WifiRepair {
     }
 
     if ($Level -eq 'Renew') {
+        $cooldown = [int](Get-Cfg 'RenewCooldownSeconds' 600)
+        if ($script:LastRenewAt) {
+            $left = $cooldown - ($now - $script:LastRenewAt).TotalSeconds
+            if ($left -gt 0) {
+                Write-Log ('[wifi] renew skipped, cooldown {0}s left' -f [int]$left)
+                return $false
+            }
+        }
+        $script:LastRenewAt = $now
+        # A single renew only. No /release: releasing the lease can leave the
+        # machine in a half-authenticated state that looks "online" to NCSI.
         $r = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/renew', $ifaceName) -TimeoutSec 20
         Write-Log ('[wifi] R2 renew exit={0} timeout={1} dur={2}ms' -f $r.ExitCode, $r.TimedOut, $r.DurationMs)
-        if ($r.ExitCode -ne 0) {
-            $rr = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/release', $ifaceName) -TimeoutSec 10
-            Write-Log ('[wifi] R2 release exit={0} timeout={1} dur={2}ms' -f $rr.ExitCode, $rr.TimedOut, $rr.DurationMs)
-            $r = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/renew', $ifaceName) -TimeoutSec 20
-            Write-Log ('[wifi] R2 renew-retry exit={0} timeout={1} dur={2}ms' -f $r.ExitCode, $r.TimedOut, $r.DurationMs)
-        }
         if ($DebugMode -and $r.StdOut) { Write-Log ('[wifi] renew output: ' + (Protect-Secret (($r.StdOut -replace '\s+', ' ').Trim()))) }
         return ($r.ExitCode -eq 0)
     }
     return $false
+}
+
+function Invoke-FlushDns {
+    $r = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/flushdns') -TimeoutSec 5
+    Write-Log ('[dns] flushdns exit={0} dur={1}ms' -f $r.ExitCode, $r.DurationMs)
+    return ($r.ExitCode -eq 0)
 }
 # --------------------------------------------------------------------------
 # portal page / settings
@@ -878,7 +955,7 @@ function Wait-Online([int]$TimeoutSec = 20) {
     $ok = $false
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
         Start-Sleep -Seconds 2
-        if (Test-HttpInternet 3) { $ok = $true; break }
+        if ((Test-WebAlive -TimeoutSec 3).Ok) { $ok = $true; break }
     }
     $sw.Stop()
     return [pscustomobject]@{ Online = $ok; Elapsed = $sw.Elapsed }
@@ -970,13 +1047,14 @@ try {
             # ---------------- online ----------------
             if ($snap.State -eq 'Online') {
                 if ($offlineSince) {
-                    Write-Log ('[metric] down_duration={0} cause={1}' -f (Format-Duration ($now - $offlineSince)), $lastCause)
+                    Write-Log ('[metric] down_duration={0} cause={1} portal={2} web={3}' -f (Format-Duration ($now - $offlineSince)), $lastCause, $snap.PortalReachable, $snap.Detail)
                     $offlineSince = $null
                 }
                 if ($lastState -ne 'Online') { Write-Log ('[state] {0} -> Online' -f $lastState) }
                 $lastState = 'Online'
                 $script:FailCount           = 0
                 $script:AuthConfigFailCount = 0
+                $script:LoginOkStreak       = 0
                 $alerted     = $false
                 $stableCount++
 
@@ -1023,47 +1101,95 @@ try {
             $script:FailCount++
             $stop = $false
 
-            switch ($snap.State) {
-                'NoAdapter'    { }
-                'LinkDown'     { [void](Invoke-WifiRepair -Level Connect) }
-                'SsidMismatch' { [void](Invoke-WifiRepair -Level Connect) }
-                'NoIP'         { [void](Invoke-WifiRepair -Level Renew) }
-                'NoGateway'    { [void](Invoke-WifiRepair -Level Renew) }
-                'PortalDown'   { }
-                default {
-                    $forceRefresh = @('Fail', 'AcError', 'ConnFail') -contains $script:LastPortalKind
-                    $login = Invoke-PortalLogin -ClientIPHint $snap.IP -ForceRefresh:$forceRefresh
-
-                    switch ($login.Kind) {
-                        'Ok' { $script:AuthConfigFailCount = 0 }
-                        'Closed' {
-                            $until = Test-PortalWindow $login.Msg
-                            if ($until) {
-                                $script:PortalClosedUntil = $until
-                                Write-Log ('[loop] portal closed until {0:yyyy-MM-dd HH:mm:ss}' -f $until)
-                            } else {
-                                Write-Log '[loop] portal closed but window not parsed, using backoff'
-                            }
-                        }
-                        'ConfigError' {
-                            $script:AuthConfigFailCount++
-                            Write-Log ('[auth] configuration failure {0}: {1}' -f $script:AuthConfigFailCount, $script:LastPortalMessage)
-                            if ($script:AuthConfigFailCount -ge 3) {
-                                Write-Log '[auth] stopping after 3 configuration failures to avoid portal limits'
-                                $exitCode = 3
-                                $stop = $true
-                            }
-                        }
-                        default { $script:AuthConfigFailCount = 0 }
+            # M3: never act on a single failed probe. A 1.4.0 run logged in
+            # again while it was already online, because one probe blipped.
+            if ($snap.State -in @('NeedsLogin', 'PortalDown') -and -not $NoRepair) {
+                Start-Sleep -Seconds 2
+                $confirm = Test-WebAlive -TimeoutSec 3
+                if ($confirm.Ok) {
+                    Write-Log ('[net] probe recovered on retry ({0}), skipping action' -f $confirm.Url)
+                    if ($offlineSince) {
+                        Write-Log ('[metric] down_duration={0} cause={1} portal={2} web={3}' -f (Format-Duration ($now - $offlineSince)), $lastCause, $snap.PortalReachable, $snap.Detail)
+                        $offlineSince = $null
                     }
+                    $lastState = 'Online'
+                    $script:FailCount     = 0
+                    $script:LoginOkStreak = 0
+                    if ($Once) { break }
+                    Start-Sleep -Seconds 30
+                    continue
+                }
+            }
 
-                    if (-not $stop -and $login.Kind -ne 'Closed') {
-                        $wait = Wait-Online -TimeoutSec ([int](Get-Cfg 'LoginWaitSeconds' 20))
-                        Write-Log ('[portal] login kind={0} online={1} dur={2}' -f $login.Kind, $wait.Online, (Format-Duration $wait.Elapsed))
-                        if ($wait.Online) {
-                            $script:FailCount         = 0
-                            $script:PortalClosedUntil = $null
-                            $script:HaveLoggedIn      = $true
+            switch ($snap.State) {
+                'NoAdapter' { }
+                'LinkDown' {
+                    if ($NoRepair) { Write-Log '[dry] would reconnect wifi (LinkDown)' }
+                    else { [void](Invoke-WifiRepair -Level Connect) }
+                }
+                'SsidMismatch' {
+                    if ($NoRepair) { Write-Log '[dry] would reconnect wifi (SSID mismatch)' }
+                    else { [void](Invoke-WifiRepair -Level Connect) }
+                }
+                'NoIP' {
+                    if ($NoRepair) { Write-Log '[dry] would renew DHCP lease (no ip)' }
+                    else { [void](Invoke-WifiRepair -Level Renew) }
+                }
+                # NoGateway is a label only. Campus gateways often drop ICMP, and
+                # renewing the lease here is what broke a working connection in 1.4.0.
+                'NoGateway'  { }
+                'PortalDown' { }
+                default {
+                    $cooldown = [int](Get-Cfg 'LoginCooldownSeconds' 600)
+                    $left = 0
+                    if ($script:LastLoginAt) { $left = [int]($cooldown - ($now - $script:LastLoginAt).TotalSeconds) }
+
+                    if ($NoRepair) {
+                        Write-Log ('[dry] would login (portal={0} {1})' -f $snap.PortalReachable, $snap.Detail)
+                    } elseif ($script:LoginOkStreak -ge 2) {
+                        Write-Log ('[portal] login suppressed: {0} ok logins in a row without internet' -f $script:LoginOkStreak)
+                    } elseif ($left -gt 0) {
+                        Write-Log ('[portal] login skipped, cooldown {0}s left' -f $left)
+                    } else {
+                        $script:LastLoginAt = $now
+                        $forceRefresh = @('Fail', 'AcError', 'ConnFail') -contains $script:LastPortalKind
+                        $login = Invoke-PortalLogin -ClientIPHint $snap.IP -ForceRefresh:$forceRefresh
+
+                        switch ($login.Kind) {
+                            'Ok' { $script:AuthConfigFailCount = 0 }
+                            'Closed' {
+                                $until = Test-PortalWindow $login.Msg
+                                if ($until) {
+                                    $script:PortalClosedUntil = $until
+                                    Write-Log ('[loop] portal closed until {0:yyyy-MM-dd HH:mm:ss}' -f $until)
+                                } else {
+                                    Write-Log '[loop] portal closed but window not parsed, using backoff'
+                                }
+                            }
+                            'ConfigError' {
+                                $script:AuthConfigFailCount++
+                                Write-Log ('[auth] configuration failure {0}: {1}' -f $script:AuthConfigFailCount, $script:LastPortalMessage)
+                                if ($script:AuthConfigFailCount -ge 3) {
+                                    Write-Log '[auth] stopping after 3 configuration failures to avoid portal limits'
+                                    $exitCode = 3
+                                    $stop = $true
+                                }
+                            }
+                            default { $script:AuthConfigFailCount = 0 }
+                        }
+
+                        if (-not $stop -and $login.Kind -ne 'Closed') {
+                            $wait = Wait-Online -TimeoutSec ([int](Get-Cfg 'LoginWaitSeconds' 20))
+                            Write-Log ('[portal] login kind={0} online={1} dur={2}' -f $login.Kind, $wait.Online, (Format-Duration $wait.Elapsed))
+                            if ($wait.Online) {
+                                $script:FailCount         = 0
+                                $script:PortalClosedUntil = $null
+                                $script:HaveLoggedIn      = $true
+                                $script:LoginOkStreak     = 0
+                                if (-not $NoRepair) { [void](Invoke-FlushDns) }
+                            } elseif ($login.Kind -eq 'Ok') {
+                                $script:LoginOkStreak++
+                            }
                         }
                     }
                 }
