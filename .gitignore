@@ -3,6 +3,8 @@ config.ps1
 
 # runtime logs
 keepalive.log
+keepalive.log.*
+portal.cache.json
 *.log
 
 # editors / OS

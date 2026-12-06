@@ -1,6 +1,6 @@
-# NJUPT-net-KeepAlive
+﻿# NJUPT-net-KeepAlive
 
-当前版本：**1.3.0**
+当前版本：**1.4.0**
 
 南京邮电大学（NJUPT）校园网 **后台保活 + 断网自动重连** 的轻量 PowerShell 方案。
 
@@ -15,10 +15,11 @@
 - **零额外依赖**：只用 Windows 自带的 PowerShell 5.1、`curl.exe` 和 `netsh`
 - **占用小**：一个 PowerShell 进程常驻，内存约 30–50 MB
 - **后台静默**：计划任务开机 / 登录自动启动，隐藏窗口
-- **有线优先，断线切无线**：有线可用时认证有线；有线断开自动连校园 WiFi
-- **NAT 感知**：自动从 Portal 页面读取服务器认定的客户端 IP，适配宿舍路由器 NAT
-- **断网自愈**：60 秒检测一次，掉线自动重新认证
-- **失败退避**：失败后逐步延长等待时间，最长 5 分钟，避免触发 Portal 的失败锁定
+- **以系统联网状态为准**：直接用 Windows 自己的联网判定，不再按网卡类型猜
+- **NAT 感知**：优先用网卡 IP，认证失败时回退到 Portal 页面里的 `v46ip`
+- **断网自愈**：只在链路异常时才动手；正常时 60–120 秒零请求轮询
+- **分层退避**：按故障类型分别退避（10–120 秒），不再一律等 5 分钟
+- **夜间静默**：识别 23:30–06:00 的禁止上网时段，直接睡到 06:00，不做无效请求
 - **单实例保护**：同一时间只允许一个保活进程运行，避免两个任务互相顶号
 - **日志可查**：记录出口地址、HTTP 状态、`curl` 退出码和 Portal 响应，账号密码会被隐藏
 
@@ -53,16 +54,28 @@
 ## 工作原理
 
 ```
-每 60 秒：
-  ├─ 访问 msftconnecttest.com，内容必须等于 "Microsoft Connect Test"
-  │    （被 Portal 劫持时内容不对，视为“没网”）
-  ├─ 没网：
-  │    ├─ 有线网卡 Up → 直接用有线认证
-  │    └─ 有线断开   → netsh 连接校园 WiFi，再认证
-  ├─ 认证前先 GET /a79.htm，解析 v46ip（服务器看到的客户端 IP）
-  ├─ 从当前 Portal 脚本读取 jsVersion，再用 curl 向 802 端口发送完整认证请求
-  └─ 认证后 5 秒再探测一次，失败则退避
+每轮只做一次快照，再由快照决定一个动作：
+
+  ├─ 系统是否已联网（Network List Manager，零请求）
+  │    └─ 是 → 什么都不做，60–120 秒后再看
+  ├─ 无线网卡状态 / SSID / 信号（netsh，仅在网卡 Up 时读）
+  ├─ IPv4 与网关（.NET NetworkInterface，不走 WMI）
+  ├─ 网关 ICMP ≤ 1 秒
+  ├─ Portal 10.10.244.11:802 TCP ≤ 1 秒
+  └─ 任一层失败即短路，不再继续往下测
+
+判定结果与动作：
+
+  Online            已经在网，不动
+  PortalClosed      23:30–06:00，睡到 06:00 前后
+  LinkDown / 换网   netsh connect（必要时先 disconnect）
+  NoIP / NoGateway   ipconfig /renew
+  PortalDown        Portal 服务器不可达，只重试，不碰网卡
+  NeedsLogin        先确认真的没网，再抓 Portal 配置并登录
 ```
+
+Portal 页面（`a79.htm` / `a59.js` / `loadConfig`）的结果会缓存 30 分钟，
+只有缓存过期或认证失败时才会重新抓取；链路不通时根本不会去抓。
 
 几个和 NJUPT 相关的关键点：
 
@@ -144,6 +157,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `PortalIP` | 认证服务器 IP（**关键**） | `10.10.244.11` |
 | `PortalPort` | eportal 端口 | `802` |
 
+以下键**全部可选**，不写就使用默认值：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `ProbeTimeoutMs` | `1000` | ICMP / TCP 探测超时（毫秒） |
+| `LoginConnectTimeout` | `3` | 登录请求的连接超时（秒） |
+| `LoginMaxTime` | `8` | 登录请求总超时（秒） |
+| `LoginWaitSeconds` | `20` | 登录后等待联网的时长（秒） |
+| `PageMaxTime` | `6` | 抓取 Portal 页面配置的超时（秒） |
+| `PortalCacheMinutes` | `30` | Portal 页面配置缓存时长（分钟） |
+| `IdleSeconds` | `60` | 在线时的轮询间隔（秒） |
+| `IdleStableSeconds` | `120` | 连续 10 次在线后的轮询间隔（秒） |
+| `LinkDownAlertMinutes` | `10` | 链路持续异常多久后写告警日志（分钟） |
+| `LogMaxBytes` | `2097152` | 日志轮转阈值（字节） |
+| `LogKeep` | `3` | 保留的历史日志份数 |
+
 `PortalIP` 可以通过在线时执行 `Resolve-DnsName p.njupt.edu.cn -Type A` 获取。
 
 从旧版本升级时，除了更新 `portal.ps1`，还要把已有 `config.ps1` 中的
@@ -154,6 +183,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 
 脚本会从 Portal 的 `page/loadConfig` 接口读取当前账号后缀、登录方式和终端参数。
 服务器信息可用时以服务器配置为准，本地 `AccountSuffix` 作为读取失败时的兜底。
+
+## 链路状态与日志
+
+日志每行以标签开头。`[state]` 只在状态变化时出现，`[loop]` 每分钟最多一行：
+
+```
+18:23:11 [state] Online -> LinkDown ssid="NJUPT-CMCC" sig=- ip=- gw=-
+18:23:11 [wifi] R1 connect exit=0 timeout=False dur=8421ms out="request completed"
+18:23:19 [wifi] R1 result ssid="" signal= ok=False
+18:23:19 [loop] retry in 10s state=LinkDown fail=1 down=8s
+18:40:02 [alert] wifi not usable for 10m (state=LinkDown fails=17); this looks like a driver or AP level problem the script cannot repair, see README
+06:00:05 [state] PortalClosed -> NoIP ip=169.254.11.7
+06:00:09 [wifi] R2 renew exit=0 timeout=False dur=3210ms
+06:00:12 [portal] login kind=Ok online=True dur=1.9s
+06:00:12 [metric] down_duration=6h30m cause=PortalClosed
+```
+
+| 标签 | 含义 |
+|---|---|
+| `[state]` | 链路状态发生变化 |
+| `[net]` | 联网判定相关（例如 NLM 与实测结果不一致） |
+| `[wifi]` | 无线连接 / 续租动作，含 `netsh` 原始输出与耗时 |
+| `[portal]` | Portal 请求与返回 |
+| `[loop]` | 本轮结束，下一轮的等待时间 |
+| `[auth]` | 账号 / 密码类配置错误 |
+| `[alert]` | 持续异常且脚本无法自愈 |
+| `[metric]` | 断网时长与原因的统计行 |
+
+出现 `[alert]` 时基本可以判定不是账号问题，而是网卡驱动或 AP 侧问题：
+先看 `netsh wlan show interfaces` 里的信号强度，再考虑更新无线网卡驱动。
+脚本**不会**自动禁用 / 启用网卡，也不会重启 WLAN 服务。
 
 ## 常见问题
 
@@ -195,12 +255,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -ProbeOnly
 
 ```
 NJUPT-net-KeepAlive/
-├── portal.ps1            # 主逻辑：探测、WiFi 切换、Portal 认证
-├── config.example.ps1    # 配置模板
+├── portal.ps1            # 主逻辑：快照、链路修复、Portal 认证
+├── config.example.ps1    # 配置模板（含全部可选键）
 ├── install.ps1           # 交互式安装 + 注册计划任务
 ├── install.bat           # 管理员一键安装
-├── test-once.bat         # 注销后双击执行一次认证测试
+├── test-once.bat         # 双击执行一次测试
 ├── uninstall.bat         # 卸载计划任务
+├── tests/
+│   └── selftest.ps1      # 离线单元测试（不联网）
+├── keepalive.log         # 运行日志（自动轮转，已 gitignore）
+├── portal.cache.json     # Portal 页面配置缓存（已 gitignore）
 ├── README.md
 ├── LICENSE
 └── .gitignore
