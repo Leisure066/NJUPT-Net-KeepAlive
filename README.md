@@ -1,6 +1,6 @@
 ﻿# NJUPT-net-KeepAlive
 
-当前版本：**1.4.0**
+当前版本：**1.4.1**
 
 南京邮电大学（NJUPT）校园网 **后台保活 + 断网自动重连** 的轻量 PowerShell 方案。
 
@@ -68,10 +68,11 @@
 
   Online            已经在网，不动
   PortalClosed      23:30–06:00，睡到 06:00 前后
-  LinkDown / 换网   netsh connect（必要时先 disconnect）
-  NoIP / NoGateway   ipconfig /renew
+  LinkDown / 换网   netsh connect（60 秒内最多一次）
+  NoIP              ipconfig /renew（10 分钟内最多一次）
+  NoGateway         只记录，不动网络（校园网关常屏蔽 ICMP）
   PortalDown        Portal 服务器不可达，只重试，不碰网卡
-  NeedsLogin        先确认真的没网，再抓 Portal 配置并登录
+  NeedsLogin        连续两次探测都失败，才抓 Portal 配置并登录
 ```
 
 Portal 页面（`a79.htm` / `a59.js` / `loadConfig`）的结果会缓存 30 分钟，
@@ -170,6 +171,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `IdleSeconds` | `60` | 在线时的轮询间隔（秒） |
 | `IdleStableSeconds` | `120` | 连续 10 次在线后的轮询间隔（秒） |
 | `LinkDownAlertMinutes` | `10` | 链路持续异常多久后写告警日志（分钟） |
+| `ProbeTimeoutSeconds` | `4` | 单个探测目标的超时（秒） |
+| `LoginCooldownSeconds` | `600` | 两次 Portal 登录之间的最小间隔（秒） |
+| `ConnectCooldownSeconds` | `60` | 两次 `netsh wlan connect` 的最小间隔（秒） |
+| `RenewCooldownSeconds` | `600` | 两次 `ipconfig /renew` 的最小间隔（秒） |
 | `LogMaxBytes` | `2097152` | 日志轮转阈值（字节） |
 | `LogKeep` | `3` | 保留的历史日志份数 |
 
@@ -210,10 +215,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `[auth]` | 账号 / 密码类配置错误 |
 | `[alert]` | 持续异常且脚本无法自愈 |
 | `[metric]` | 断网时长与原因的统计行 |
+| `[dns]` | 登录成功后的 `ipconfig /flushdns` |
+| `[dry]` | `-NoRepair` 模式下"本来会做什么" |
 
 出现 `[alert]` 时基本可以判定不是账号问题，而是网卡驱动或 AP 侧问题：
 先看 `netsh wlan show interfaces` 里的信号强度，再考虑更新无线网卡驱动。
 脚本**不会**自动禁用 / 启用网卡，也不会重启 WLAN 服务。
+
+排查时可以先跑只读模式，脚本只写日志、不改任何网络状态：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -ConfigPath .\config.ps1 -Once -NoRepair -DebugMode
+```
 
 ## 常见问题
 
