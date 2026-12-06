@@ -448,7 +448,8 @@ function Get-NetSnapshot {
     #    not used here: campus networks whitelist it for NCSI, so it answers
     #    200 even while the device is still unauthenticated.
     $web = Test-WebAlive -TimeoutSec ([int](Get-Cfg 'ProbeTimeoutSeconds' 4))
-    $snap.Detail = 'web:' + $web.Kind
+    if ($snap.Detail) { $snap.Detail = $snap.Detail + ';web:' + $web.Kind }
+    else { $snap.Detail = 'web:' + $web.Kind }
     if ($web.Ok) {
         if (-not $script:NlmSuspectUntil -or (Get-Date) -gt $script:NlmSuspectUntil) {
             $script:NlmSuspectUntil = (Get-Date).AddMinutes(5)
