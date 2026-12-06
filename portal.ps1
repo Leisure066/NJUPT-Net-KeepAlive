@@ -1,77 +1,93 @@
 #Requires -Version 5.1
+#
+# 1.4.0 note: this file is intentionally 100% ASCII. Windows PowerShell 5.1
+# reads .ps1 files as ANSI unless a BOM is present, so any Chinese literal in
+# the source would be decoded incorrectly on a GBK system. Portal reply
+# messages are therefore matched with \uXXXX escapes, which the .NET regex
+# engine expands at match time.
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.ps1'),
     [switch]$Once,
     [switch]$DebugMode,
     [switch]$ProbeOnly,
-    [switch]$ForceLogin
+    [switch]$ForceLogin,
+    [switch]$ForceHttpProbe
 )
 
 $ErrorActionPreference = 'Continue'
-$script:KeepAliveVersion = '1.3.0'
-$script:FailCount = 0
-$script:AuthConfigFailCount = 0
-$script:LastPortalMessage = ''
-$script:LogFile = Join-Path $PSScriptRoot 'keepalive.log'
+
+$script:KeepAliveVersion     = '1.4.0'
+$script:LogFile              = Join-Path $PSScriptRoot 'keepalive.log'
+$script:PortalCacheFile      = Join-Path $PSScriptRoot 'portal.cache.json'
+$script:FailCount            = 0
+$script:AuthConfigFailCount  = 0
+$script:LastPortalMessage    = ''
+$script:LastPortalKind       = ''
+$script:PortalClosedUntil    = $null
+$script:NlmSuspectUntil      = [datetime]::MinValue
+$script:ResolvedIface        = $null
+$script:WlanCache            = $null
+$script:WlanCacheAt          = [datetime]::MinValue
+$script:LastPortalSettings   = $null
+$script:HaveLoggedIn         = $false
+
+# --------------------------------------------------------------------------
+# logging
+# --------------------------------------------------------------------------
 
 function Write-Log([string]$Message) {
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    Add-Content -Path $script:LogFile -Value $line -Encoding UTF8
+    try {
+        Add-Content -Path $script:LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+    } catch { }
     if ($DebugMode) { Write-Host $line }
 }
 
-function Test-Internet {
-    try {
-        $r = Invoke-WebRequest -Uri 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 8
-        return ($r.Content.Trim() -eq 'Microsoft Connect Test')
-    } catch {
-        return $false
+function Rotate-Log {
+    $maxBytes = [int64](Get-Cfg 'LogMaxBytes' 2097152)
+    $keep     = [int](Get-Cfg 'LogKeep' 3)
+    if ($keep -lt 1) { return }
+    if (-not (Test-Path -LiteralPath $script:LogFile)) { return }
+    $item = Get-Item -LiteralPath $script:LogFile -ErrorAction SilentlyContinue
+    if (-not $item -or $item.Length -lt $maxBytes) { return }
+    for ($i = $keep - 1; $i -ge 1; $i--) {
+        $src = '{0}.{1}' -f $script:LogFile, $i
+        $dst = '{0}.{1}' -f $script:LogFile, ($i + 1)
+        if (Test-Path -LiteralPath $src) {
+            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction SilentlyContinue
+        }
     }
+    Move-Item -LiteralPath $script:LogFile -Destination ('{0}.1' -f $script:LogFile) -Force -ErrorAction SilentlyContinue
 }
 
-function Get-WifiState {
-    $p = Get-NetConnectionProfile -InterfaceAlias $Config.WlanIface -ErrorAction SilentlyContinue
-    if ($p) { return [pscustomobject]@{ SSID = $p.Name; State = 'connected' } }
-    return [pscustomobject]@{ SSID = ''; State = 'disconnected' }
-}
-
-function Get-WiredAdapter {
-    return Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-           Where-Object { $_.InterfaceDescription -notmatch 'Wireless|Wi-Fi|WLAN|802\.11' -and $_.Status -eq 'Up' } |
-           Select-Object -First 1
-}
-
-function Test-WiredUp {
-    return [bool](Get-WiredAdapter)
-}
-
-function Ensure-Wifi {
-    $wifi = Get-WifiState
-    if ($wifi.State -eq 'connected' -and $wifi.SSID -eq $Config.SSID) { return $true }
-    Write-Log ("connecting wifi {0} (current: state={1} ssid={2})" -f $Config.SSID, $wifi.State, $wifi.SSID)
-    netsh wlan connect name="$($Config.SSID)" interface="$($Config.WlanIface)" 2>$null | Out-Null
-    for ($i = 0; $i -lt 6; $i++) {
-        Start-Sleep -Seconds 5
-        $after = Get-WifiState
-        if ($after.State -eq 'connected' -and $after.SSID -eq $Config.SSID) { break }
+function Format-Duration([TimeSpan]$Span) {
+    if ($Span.TotalHours -ge 1) {
+        return ('{0}h{1}m' -f [int][Math]::Floor($Span.TotalHours), $Span.Minutes)
     }
-    Write-Log ("wifi after connect: state={0} ssid={1}" -f $after.State, $after.SSID)
-    return ($after.State -eq 'connected' -and $after.SSID -eq $Config.SSID)
+    if ($Span.TotalMinutes -ge 1) {
+        return ('{0}m{1}s' -f [int][Math]::Floor($Span.TotalMinutes), $Span.Seconds)
+    }
+    return ('{0}s' -f [int]$Span.TotalSeconds)
 }
 
-function Get-LocalIP {
-    $eth = Get-WiredAdapter
-    if ($eth) {
-        $ip = Get-NetIPAddress -InterfaceAlias $eth.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-              Where-Object { $_.IPAddress -notlike '169.254.*' } |
-              Select-Object -First 1
-        if ($ip) { return $ip.IPAddress }
+# --------------------------------------------------------------------------
+# config helpers
+# --------------------------------------------------------------------------
+
+function Get-Cfg([string]$Key, $Default) {
+    if ($null -ne $Config -and $Config.ContainsKey($Key)) {
+        $v = $Config[$Key]
+        if ($null -ne $v -and "$v" -ne '') { return $v }
     }
-    $ip2 = Get-NetIPAddress -InterfaceAlias $Config.WlanIface -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-           Where-Object { $_.IPAddress -notlike '169.254.*' } |
-           Select-Object -First 1
-    if ($ip2) { return $ip2.IPAddress }
-    return ''
+    return $Default
+}
+
+function Get-PortalHost {
+    return [string](Get-Cfg 'PortalIP' '10.10.244.11')
+}
+
+function Get-PortalPort {
+    return [int](Get-Cfg 'PortalPort' 802)
 }
 
 function Get-Account([string]$Suffix, [bool]$UsePrefix) {
@@ -79,117 +95,11 @@ function Get-Account([string]$Suffix, [bool]$UsePrefix) {
     return ($prefix + $Config.Username + $Suffix)
 }
 
-function Get-PortalHost {
-    if ($Config.PortalIP) { return $Config.PortalIP }
-    return '10.10.244.11'
-}
-
-function Get-PortalPort {
-    if ($Config.PortalPort) { return [int]$Config.PortalPort }
-    return 802
-}
-
-function New-PortalPageResult {
-    return [pscustomobject]@{
-        HttpCode = ''
-        CurlExit = -1
-        ClientIP = ''
-        JsVersion = '4.5.1'
-        AccountSuffix = $null
-        LoginMethod = 1
-        AccountPrefixEnabled = $true
-        NoFilterAccAndPwd = 0
-        EnableR3 = 0
-        EnableUuid = 0
-        Rcn = ''
-        SettingsLoaded = $false
-    }
-}
-
-function Get-PortalPage {
-    $result = New-PortalPageResult
-    $tmp = Join-Path $env:TEMP ('portal-' + [guid]::NewGuid().ToString('N') + '.html')
-    $err = Join-Path $env:TEMP ('portal-' + [guid]::NewGuid().ToString('N') + '.err')
-    $jsTmp = Join-Path $env:TEMP ('portal-js-' + [guid]::NewGuid().ToString('N') + '.js')
-    $settingsTmp = Join-Path $env:TEMP ('portal-settings-' + [guid]::NewGuid().ToString('N') + '.json')
-    try {
-        $errPath = $err.Replace('\', '/')
-        $pageUrl = "https://{0}/a79.htm" -f (Get-PortalHost)
-        $result.HttpCode = (& curl.exe -k -sS -m 10 --stderr $errPath -o $tmp -w '%{http_code}' $pageUrl | Out-String).Trim()
-        $result.CurlExit = $LASTEXITCODE
-        if (Test-Path $tmp -PathType Leaf) {
-            $html = Get-Content -Path $tmp -Raw -Encoding Default -ErrorAction SilentlyContinue
-            if ($null -eq $html) { $html = '' }
-            $m = [regex]::Match($html, "v46ip\s*=\s*'([0-9.]+)'")
-            if ($m.Success) { $result.ClientIP = $m.Groups[1].Value }
-            $fileVersion = ''
-            $m = [regex]::Match($html, 'fileVersion\s*=\s*"([^"]+)"')
-            if ($m.Success) { $fileVersion = $m.Groups[1].Value }
-            $jsUrl = "https://{0}/a59.js" -f (Get-PortalHost)
-            if ($fileVersion) { $jsUrl += '?v=_' + $fileVersion }
-            & curl.exe -k -sS -m 10 --stderr NUL -o $jsTmp $jsUrl | Out-Null
-            if (Test-Path $jsTmp -PathType Leaf) {
-                $js = Get-Content -Path $jsTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-                if ($null -ne $js) {
-                    $m = [regex]::Match($js, "var\s+jsVersion\s*=\s*'([^']+)'")
-                    if ($m.Success) { $result.JsVersion = $m.Groups[1].Value }
-                }
-            }
-            if ($result.ClientIP) {
-                $encodedIp = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($result.ClientIP))
-                $settingsUrl = "https://{0}:{1}/eportal/portal/page/loadConfig" -f (Get-PortalHost), (Get-PortalPort)
-                & curl.exe -k -sS -G -m 10 --stderr NUL `
-                    --data-urlencode 'callback=dr1003' `
-                    --data-urlencode 'program_index=1' `
-                    --data-urlencode 'wlan_vlan_id=0' `
-                    --data-urlencode "wlan_user_ip=$encodedIp" `
-                    --data-urlencode 'wlan_user_ipv6=' `
-                    --data-urlencode "wlan_user_ssid=$($Config.SSID)" `
-                    --data-urlencode 'wlan_user_areaid=' `
-                    --data-urlencode 'wlan_ac_ip=' `
-                    --data-urlencode 'wlan_ap_mac=' `
-                    --data-urlencode 'gw_id=' `
-                    --data-urlencode "jsVersion=$($result.JsVersion)" `
-                    -o $settingsTmp $settingsUrl | Out-Null
-                if (Test-Path $settingsTmp -PathType Leaf) {
-                    $settingsText = Get-Content -Path $settingsTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-                    $settingsMatch = if ($null -ne $settingsText) { [regex]::Match($settingsText, '\{.*\}', [Text.RegularExpressions.RegexOptions]::Singleline) } else { $null }
-                    if ($settingsMatch -and $settingsMatch.Success) {
-                        try {
-                            $settings = $settingsMatch.Value | ConvertFrom-Json
-                            if ($settings.code -eq 1 -and $settings.data) {
-                                $result.AccountSuffix = [string]$settings.data.account_suffix
-                                $result.LoginMethod = [int]$settings.data.login_method
-                                $result.AccountPrefixEnabled = ([int]$settings.data.account_prefix -eq 1)
-                                $result.NoFilterAccAndPwd = [int]$settings.data.no_filter_accandpwd
-                                $result.EnableR3 = [int]$settings.data.enable_r3
-                                $result.EnableUuid = [int]$settings.data.enable_uuid
-                                $result.Rcn = [string]$settings.data.rcn
-                                $result.SettingsLoaded = $true
-                            }
-                        } catch { }
-                    }
-                }
-            }
-            return $result
-        }
-        return $result
-    } catch {
-        $result.CurlExit = -1
-        return $result
-    } finally {
-        if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $err) { Remove-Item $err -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $jsTmp) { Remove-Item $jsTmp -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $settingsTmp) { Remove-Item $settingsTmp -Force -ErrorAction SilentlyContinue }
-    }
-}
-
 function Protect-Secret([string]$Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     $safe = $Text
-    if ($Config.Username) { $safe = $safe.Replace($Config.Username, '***') }
-    if ($Config.Password) { $safe = $safe.Replace($Config.Password, '***') }
+    if ($Config.Username) { $safe = $safe.Replace([string]$Config.Username, '***') }
+    if ($Config.Password) { $safe = $safe.Replace([string]$Config.Password, '***') }
     return $safe
 }
 
@@ -197,50 +107,691 @@ function ConvertTo-CurlConfigValue([string]$Value) {
     if ($null -eq $Value) { return '' }
     return $Value.Replace('\', '\\').Replace('"', '\"')
 }
+# --------------------------------------------------------------------------
+# native process helper (never blocks longer than TimeoutSec)
+# --------------------------------------------------------------------------
+
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments,
+        [string]$RawArguments,
+        [int]$TimeoutSec = 15
+    )
+
+    $argText = $RawArguments
+    if ([string]::IsNullOrEmpty($argText) -and $Arguments) {
+        $parts = @()
+        foreach ($a in $Arguments) {
+            if ($a -match '[\s"]') { $parts += ('"' + ($a -replace '"', '\"') + '"') } else { $parts += $a }
+        }
+        $argText = ($parts -join ' ')
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName               = $FilePath
+    $psi.Arguments              = $argText
+    $psi.UseShellExecute        = $false
+    $psi.CreateNoWindow         = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::Default
+    $psi.StandardErrorEncoding  = [System.Text.Encoding]::Default
+
+    $result = [pscustomobject]@{ ExitCode = -1; StdOut = ''; StdErr = ''; TimedOut = $false; DurationMs = 0 }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            $result.TimedOut = $true
+            try { $proc.Kill() } catch { }
+            [void]$proc.WaitForExit(2000)
+        }
+        $result.StdOut = $outTask.Result
+        $result.StdErr = $errTask.Result
+        if (-not $result.TimedOut) { $result.ExitCode = $proc.ExitCode }
+        $proc.Dispose()
+    } catch {
+        $result.StdErr = $_.Exception.Message
+    }
+    $sw.Stop()
+    $result.DurationMs = $sw.ElapsedMilliseconds
+    return $result
+}
+
+# --------------------------------------------------------------------------
+# interface / wireless state
+# --------------------------------------------------------------------------
+
+function Resolve-WlanInterface {
+    if ($script:ResolvedIface) { return $script:ResolvedIface }
+    $want = [string](Get-Cfg 'WlanIface' 'WLAN')
+    $all = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+
+    $found = $all | Where-Object { $_.Name -eq $want } | Select-Object -First 1
+    if (-not $found) {
+        $found = $all | Where-Object { $_.Name -like ('*' + $want + '*') } | Select-Object -First 1
+    }
+    if (-not $found) {
+        $found = $all | Where-Object {
+            $_.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211
+        } | Sort-Object { if ($_.OperationalStatus -eq 'Up') { 0 } else { 1 } } | Select-Object -First 1
+        if ($found) {
+            Write-Log ('[wifi] configured interface "{0}" not found, falling back to "{1}"' -f $want, $found.Name)
+        }
+    }
+    $script:ResolvedIface = $found
+    return $found
+}
+
+function Get-WlanInterfaceName {
+    if ($script:ResolvedIface) { return $script:ResolvedIface.Name }
+    return [string](Get-Cfg 'WlanIface' 'WLAN')
+}
+
+function Parse-WlanOutput([string]$Text) {
+    $info = [pscustomobject]@{ Ok = $false; Ssid = ''; Bssid = ''; Signal = ''; State = ''; Error = '' }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $info }
+    $info.Ok = $true
+
+    $m = [regex]::Match($Text, '(?im)^\s*SSID\s*:\s*(.+?)\s*$')
+    if ($m.Success) { $info.Ssid = $m.Groups[1].Value.Trim() }
+
+    $m = [regex]::Match($Text, '(?im)^\s*BSSID\s*:\s*(.+?)\s*$')
+    if ($m.Success) { $info.Bssid = $m.Groups[1].Value.Trim() }
+
+    # Signal (localized key: xinhao)
+    $m = [regex]::Match($Text, '(?im)^\s*(Signal|\u4fe1\u53f7)\s*:\s*(.+?)\s*$')
+    if ($m.Success) { $info.Signal = $m.Groups[2].Value.Trim() }
+
+    # State (localized key: zhuangtai)
+    $m = [regex]::Match($Text, '(?im)^\s*(State|\u72b6\u6001)\s*:\s*(.+?)\s*$')
+    if ($m.Success) { $info.State = $m.Groups[2].Value.Trim() }
+
+    return $info
+}
+
+function Get-WlanInfo([switch]$NoCache) {
+    if (-not $NoCache -and $script:WlanCache -and ((Get-Date) - $script:WlanCacheAt).TotalSeconds -lt 2) {
+        return $script:WlanCache
+    }
+    $r = Invoke-Native -FilePath 'netsh.exe' -Arguments @('wlan', 'show', 'interfaces') -TimeoutSec 8
+    if ($r.ExitCode -eq 0 -and $r.StdOut) {
+        $info = Parse-WlanOutput $r.StdOut
+        $info.Ok = $true
+    } else {
+        $info = [pscustomobject]@{ Ok = $false; Ssid = ''; Bssid = ''; Signal = ''; State = ''; Error = '' }
+        if ($r.TimedOut) {
+            $info.Error = 'timeout'
+        } elseif ($r.StdErr) {
+            $info.Error = $r.StdErr.Trim()
+        } else {
+            $info.Error = 'exit=' + $r.ExitCode
+        }
+    }
+    $script:WlanCache   = $info
+    $script:WlanCacheAt = Get-Date
+    return $info
+}
+
+function Test-PingAddress([string]$Address, [int]$TimeoutMs = 1000) {
+    if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
+    try {
+        $ping  = New-Object System.Net.NetworkInformation.Ping
+        $reply = $ping.Send($Address, $TimeoutMs)
+        $ok    = ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success)
+        $ping.Dispose()
+        return $ok
+    } catch {
+        return $false
+    }
+}
+
+function Test-TcpPort([string]$Address, [int]$Port, [int]$TimeoutMs = 1000) {
+    if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($Address, $Port)
+        if (-not $task.Wait($TimeoutMs)) { return $false }
+        return [bool]$client.Connected
+    } catch {
+        return $false
+    } finally {
+        try { $client.Close() } catch { }
+    }
+}
+
+function Test-HttpInternet([int]$TimeoutSec = 3) {
+    $targets = @(
+        'http://www.msftconnecttest.com/connecttest.txt',
+        'http://connect.rom.miui.com/generate_204',
+        'http://wifi.vivo.com.cn/generate_204'
+    )
+    foreach ($uri in $targets) {
+        try {
+            $r = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+            if ($r.StatusCode -eq 204) { return $true }
+            if ($r.StatusCode -eq 200 -and $r.Content -and $r.Content.Trim() -eq 'Microsoft Connect Test') { return $true }
+        } catch { }
+    }
+    return $false
+}
+
+function Test-NlmOnline {
+    if ($ForceHttpProbe) { return $false }
+    try {
+        $nlm = New-Object -ComObject NetworkListManager
+        $v = $nlm.IsConnectedToInternet
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($nlm)
+        return [bool]$v
+    } catch {
+        return $false
+    }
+}
+# --------------------------------------------------------------------------
+# one snapshot per iteration
+#
+# States: Online | PortalClosed | NoAdapter | LinkDown | SsidMismatch |
+#         NoIP | NoGateway | PortalDown | NeedsLogin
+# --------------------------------------------------------------------------
+
+function Get-NetSnapshot {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $snap = [pscustomobject]@{
+        State           = 'Unknown'
+        Ssid            = ''
+        Bssid           = ''
+        Signal          = ''
+        IP              = ''
+        Gateway         = ''
+        Internet        = $false
+        PortalReachable = $false
+        Detail          = ''
+        DurationMs      = 0
+    }
+
+    if ($script:PortalClosedUntil -and (Get-Date) -lt $script:PortalClosedUntil) {
+        $snap.State      = 'PortalClosed'
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    # 1. cheapest possible check: the OS already knows whether it has internet.
+    if (Test-NlmOnline) {
+        $snap.State      = 'Online'
+        $snap.Internet   = $true
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    # 2. link layer
+    $iface = Resolve-WlanInterface
+    if (-not $iface) {
+        $snap.State      = 'NoAdapter'
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    $ip = ''
+    $gw = ''
+    try {
+        $props = $iface.GetIPProperties()
+        $v4 = @($props.UnicastAddresses | Where-Object {
+            $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+        })
+        $good = @($v4 | Where-Object { $_.Address.IPAddressToString -notlike '169.254.*' })
+        if ($good.Count -gt 0) { $ip = $good[0].Address.IPAddressToString }
+        elseif ($v4.Count -gt 0) { $ip = $v4[0].Address.IPAddressToString }
+
+        $g = @($props.GatewayAddresses | Where-Object {
+            $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+            $_.Address.IPAddressToString -ne '0.0.0.0'
+        })
+        if ($g.Count -gt 0) { $gw = $g[0].Address.IPAddressToString }
+    } catch { }
+
+    $snap.IP      = $ip
+    $snap.Gateway = $gw
+
+    if ($iface.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) {
+        $snap.State      = 'LinkDown'
+        $snap.Detail     = 'iface-' + $iface.OperationalStatus
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    $wlan = Get-WlanInfo
+    if ($wlan.Error) { $snap.Detail = 'netsh:' + $wlan.Error }
+    if ($wlan.Ok) {
+        $snap.Ssid   = $wlan.Ssid
+        $snap.Bssid  = $wlan.Bssid
+        $snap.Signal = $wlan.Signal
+        if (-not $wlan.Ssid) {
+            $snap.State      = 'LinkDown'
+            $snap.Detail     = 'no-ssid'
+            $snap.DurationMs = $sw.ElapsedMilliseconds
+            return $snap
+        }
+        if ($wlan.Ssid -ne [string]$Config.SSID) {
+            $snap.State      = 'SsidMismatch'
+            $snap.Detail     = 'on:' + $wlan.Ssid
+            $snap.DurationMs = $sw.ElapsedMilliseconds
+            return $snap
+        }
+    }
+
+    if (-not $ip) {
+        $snap.State      = 'NoIP'
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+    if ($ip -like '169.254.*') {
+        $snap.State      = 'NoIP'
+        $snap.Detail     = 'apipa'
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    # 3. NLM said offline: confirm with a real request so a broken NCSI does
+    #    not make us log in over and over again.
+    if (Test-HttpInternet 3) {
+        $script:NlmSuspectUntil = (Get-Date).AddMinutes(5)
+        Write-Log '[net] NLM reported offline but HTTP probe succeeded; trusting HTTP for 5m'
+        $snap.State      = 'Online'
+        $snap.Internet   = $true
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    # 4. is the portal itself reachable?
+    $snap.PortalReachable = Test-TcpPort (Get-PortalHost) (Get-PortalPort) 1000
+    if ($snap.PortalReachable) {
+        $snap.State      = 'NeedsLogin'
+        $snap.DurationMs = $sw.ElapsedMilliseconds
+        return $snap
+    }
+
+    # 5. portal unreachable: gateway decides between "no L3" and "portal down"
+    if (-not (Test-PingAddress $gw 1000)) {
+        $snap.State = 'NoGateway'
+    } else {
+        $snap.State = 'PortalDown'
+    }
+    $snap.DurationMs = $sw.ElapsedMilliseconds
+    return $snap
+}
+
+# --------------------------------------------------------------------------
+# backoff
+# --------------------------------------------------------------------------
+
+function Get-Seq([int[]]$Seq, [int]$Fail) {
+    if ($Seq.Count -eq 0) { return 60 }
+    $i = [Math]::Min([Math]::Max($Fail - 1, 0), $Seq.Count - 1)
+    return [int]$Seq[$i]
+}
+
+function Get-NextDelay([string]$State, [int]$Fail) {
+    switch ($State) {
+        'LinkDown'     { return (Get-Seq @(10, 20, 30, 60) $Fail) }
+        'SsidMismatch' { return (Get-Seq @(10, 20, 30, 60) $Fail) }
+        'NoIP'         { return (Get-Seq @(15, 30, 60) $Fail) }
+        'NoGateway'    { return (Get-Seq @(15, 30, 60) $Fail) }
+        'PortalDown'   { return (Get-Seq @(15, 30, 60, 120) $Fail) }
+        'NeedsLogin'   { return (Get-Seq @(15, 30, 60, 120) $Fail) }
+        default        { return 60 }
+    }
+}
+
+# --------------------------------------------------------------------------
+# wifi repair: only non-disruptive actions (no adapter disable/enable)
+# --------------------------------------------------------------------------
+
+function Invoke-WifiRepair {
+    param([ValidateSet('Connect', 'Renew')][string]$Level)
+
+    $ssid      = [string]$Config.SSID
+    $ifaceName = Get-WlanInterfaceName
+
+    if ($Level -eq 'Connect') {
+        $before = Get-WlanInfo -NoCache
+        if ($before.Ok -and -not $before.Ssid -and $script:HaveLoggedIn) {
+            $r0 = Invoke-Native -FilePath 'netsh.exe' -RawArguments ('wlan disconnect interface="{0}"' -f $ifaceName) -TimeoutSec 8
+            Write-Log ('[wifi] R0 disconnect exit={0} dur={1}ms' -f $r0.ExitCode, $r0.DurationMs)
+            Start-Sleep -Milliseconds 1500
+        }
+
+        $r1 = Invoke-Native -FilePath 'netsh.exe' -RawArguments ('wlan connect name="{0}" interface="{1}"' -f $ssid, $ifaceName) -TimeoutSec 10
+        $outText = ''
+        if ($r1.StdOut) { $outText = ($r1.StdOut -replace '\s+', ' ').Trim() }
+        if ($r1.StdErr) { $outText = ($outText + ' ' + ($r1.StdErr -replace '\s+', ' ')).Trim() }
+        Write-Log ('[wifi] R1 connect exit={0} timeout={1} dur={2}ms out="{3}"' -f $r1.ExitCode, $r1.TimedOut, $r1.DurationMs, (Protect-Secret $outText))
+
+        $after = $before
+        for ($i = 0; $i -lt 6; $i++) {
+            Start-Sleep -Seconds 2
+            $after = Get-WlanInfo -NoCache
+            if ($after.Ok -and $after.Ssid -eq $ssid) { break }
+        }
+        $ok = [bool]($after.Ok -and $after.Ssid -eq $ssid)
+        Write-Log ('[wifi] R1 result ssid="{0}" signal={1} ok={2}' -f $after.Ssid, $after.Signal, $ok)
+        if ($ok) { $script:HaveLoggedIn = $true }
+        return $ok
+    }
+
+    if ($Level -eq 'Renew') {
+        $r = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/renew', $ifaceName) -TimeoutSec 20
+        Write-Log ('[wifi] R2 renew exit={0} timeout={1} dur={2}ms' -f $r.ExitCode, $r.TimedOut, $r.DurationMs)
+        if ($r.ExitCode -ne 0) {
+            $rr = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/release', $ifaceName) -TimeoutSec 10
+            Write-Log ('[wifi] R2 release exit={0} timeout={1} dur={2}ms' -f $rr.ExitCode, $rr.TimedOut, $rr.DurationMs)
+            $r = Invoke-Native -FilePath 'ipconfig.exe' -Arguments @('/renew', $ifaceName) -TimeoutSec 20
+            Write-Log ('[wifi] R2 renew-retry exit={0} timeout={1} dur={2}ms' -f $r.ExitCode, $r.TimedOut, $r.DurationMs)
+        }
+        if ($DebugMode -and $r.StdOut) { Write-Log ('[wifi] renew output: ' + (Protect-Secret (($r.StdOut -replace '\s+', ' ').Trim()))) }
+        return ($r.ExitCode -eq 0)
+    }
+    return $false
+}
+# --------------------------------------------------------------------------
+# portal page / settings
+# --------------------------------------------------------------------------
+
+function New-PortalPageResult {
+    return [pscustomobject]@{
+        HttpCode             = ''
+        CurlExit             = -1
+        ClientIP             = ''
+        JsVersion            = '4.5.1'
+        AccountSuffix        = $null
+        LoginMethod          = 1
+        AccountPrefixEnabled = $true
+        NoFilterAccAndPwd    = 0
+        EnableR3             = 0
+        EnableUuid           = 0
+        Rcn                  = ''
+        SettingsLoaded       = $false
+    }
+}
+
+function Get-PortalPage {
+    param([int]$TimeoutSec = 6)
+
+    $result = New-PortalPageResult
+    $tmp         = Join-Path $env:TEMP ('portal-' + [guid]::NewGuid().ToString('N') + '.html')
+    $err         = Join-Path $env:TEMP ('portal-' + [guid]::NewGuid().ToString('N') + '.err')
+    $jsTmp       = Join-Path $env:TEMP ('portal-js-' + [guid]::NewGuid().ToString('N') + '.js')
+    $settingsTmp = Join-Path $env:TEMP ('portal-settings-' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $errPath = $err.Replace('\', '/')
+        $pageUrl = 'https://{0}/a79.htm' -f (Get-PortalHost)
+        $result.HttpCode = (& curl.exe -k -sS --connect-timeout 3 -m $TimeoutSec --stderr $errPath -o $tmp -w '%{http_code}' $pageUrl | Out-String).Trim()
+        $result.CurlExit = $LASTEXITCODE
+        if (-not (Test-Path $tmp -PathType Leaf)) { return $result }
+
+        $html = Get-Content -Path $tmp -Raw -Encoding Default -ErrorAction SilentlyContinue
+        if ($null -eq $html) { $html = '' }
+
+        $m = [regex]::Match($html, "v46ip\s*=\s*'([0-9.]+)'")
+        if ($m.Success) { $result.ClientIP = $m.Groups[1].Value }
+
+        $fileVersion = ''
+        $m = [regex]::Match($html, 'fileVersion\s*=\s*"([^"]+)"')
+        if ($m.Success) { $fileVersion = $m.Groups[1].Value }
+
+        $jsUrl = 'https://{0}/a59.js' -f (Get-PortalHost)
+        if ($fileVersion) { $jsUrl += '?v=_' + $fileVersion }
+        & curl.exe -k -sS --connect-timeout 3 -m $TimeoutSec --stderr NUL -o $jsTmp $jsUrl | Out-Null
+        if (Test-Path $jsTmp -PathType Leaf) {
+            $js = Get-Content -Path $jsTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($null -ne $js) {
+                $m = [regex]::Match($js, "var\s+jsVersion\s*=\s*'([^']+)'")
+                if ($m.Success) { $result.JsVersion = $m.Groups[1].Value }
+            }
+        }
+
+        if ($result.ClientIP) {
+            $encodedIp = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($result.ClientIP))
+            $settingsUrl = 'https://{0}:{1}/eportal/portal/page/loadConfig' -f (Get-PortalHost), (Get-PortalPort)
+            & curl.exe -k -sS -G --connect-timeout 3 -m $TimeoutSec --stderr NUL `
+                --data-urlencode 'callback=dr1003' `
+                --data-urlencode 'program_index=1' `
+                --data-urlencode 'wlan_vlan_id=0' `
+                --data-urlencode "wlan_user_ip=$encodedIp" `
+                --data-urlencode 'wlan_user_ipv6=' `
+                --data-urlencode "wlan_user_ssid=$($Config.SSID)" `
+                --data-urlencode 'wlan_user_areaid=' `
+                --data-urlencode 'wlan_ac_ip=' `
+                --data-urlencode 'wlan_ap_mac=' `
+                --data-urlencode 'gw_id=' `
+                --data-urlencode "jsVersion=$($result.JsVersion)" `
+                -o $settingsTmp $settingsUrl | Out-Null
+
+            if (Test-Path $settingsTmp -PathType Leaf) {
+                $settingsText = Get-Content -Path $settingsTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                $settingsMatch = if ($null -ne $settingsText) { [regex]::Match($settingsText, '\{.*\}', [Text.RegularExpressions.RegexOptions]::Singleline) } else { $null }
+                if ($settingsMatch -and $settingsMatch.Success) {
+                    try {
+                        $settings = $settingsMatch.Value | ConvertFrom-Json
+                        if ($settings.code -eq 1 -and $settings.data) {
+                            $result.AccountSuffix        = [string]$settings.data.account_suffix
+                            $result.LoginMethod          = [int]$settings.data.login_method
+                            $result.AccountPrefixEnabled = ([int]$settings.data.account_prefix -eq 1)
+                            $result.NoFilterAccAndPwd    = [int]$settings.data.no_filter_accandpwd
+                            $result.EnableR3             = [int]$settings.data.enable_r3
+                            $result.EnableUuid           = [int]$settings.data.enable_uuid
+                            $result.Rcn                  = [string]$settings.data.rcn
+                            $result.SettingsLoaded       = $true
+                        }
+                    } catch { }
+                }
+            }
+        }
+        return $result
+    } catch {
+        $result.CurlExit = -1
+        return $result
+    } finally {
+        foreach ($f in @($tmp, $err, $jsTmp, $settingsTmp)) {
+            if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+function Read-PortalCache {
+    if (-not (Test-Path -LiteralPath $script:PortalCacheFile)) { return $null }
+    try {
+        $text = Get-Content -LiteralPath $script:PortalCacheFile -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        $o = $text | ConvertFrom-Json
+        return [pscustomobject]@{
+            FetchedAt            = [datetime]$o.FetchedAt
+            ClientIP             = [string]$o.ClientIP
+            JsVersion            = [string]$o.JsVersion
+            AccountSuffix        = [string]$o.AccountSuffix
+            LoginMethod          = [int]$o.LoginMethod
+            AccountPrefixEnabled = [bool]$o.AccountPrefixEnabled
+            NoFilterAccAndPwd    = [int]$o.NoFilterAccAndPwd
+            EnableR3             = [int]$o.EnableR3
+            EnableUuid           = [int]$o.EnableUuid
+            Rcn                  = [string]$o.Rcn
+            SettingsLoaded       = [bool]$o.SettingsLoaded
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Write-PortalCache($Settings) {
+    try {
+        $o = [ordered]@{
+            FetchedAt            = $Settings.FetchedAt.ToString('o')
+            ClientIP             = $Settings.ClientIP
+            JsVersion            = $Settings.JsVersion
+            AccountSuffix        = $Settings.AccountSuffix
+            LoginMethod          = $Settings.LoginMethod
+            AccountPrefixEnabled = $Settings.AccountPrefixEnabled
+            NoFilterAccAndPwd    = $Settings.NoFilterAccAndPwd
+            EnableR3             = $Settings.EnableR3
+            EnableUuid           = $Settings.EnableUuid
+            Rcn                  = $Settings.Rcn
+            SettingsLoaded       = $Settings.SettingsLoaded
+        }
+        $json = $o | ConvertTo-Json -Depth 4
+        [IO.File]::WriteAllText($script:PortalCacheFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+function Get-PortalSettings {
+    param([switch]$Force)
+
+    $ttl = [int](Get-Cfg 'PortalCacheMinutes' 30)
+    $now = Get-Date
+
+    $stale = $script:LastPortalSettings
+    if (-not $stale) { $stale = Read-PortalCache }
+
+    if (-not $Force -and $stale) {
+        if (($now - $stale.FetchedAt).TotalMinutes -lt $ttl) {
+            $script:LastPortalSettings = $stale
+            return $stale
+        }
+    }
+
+    $page = Get-PortalPage -TimeoutSec ([int](Get-Cfg 'PageMaxTime' 6))
+    $fresh = [pscustomobject]@{
+        FetchedAt            = $now
+        ClientIP             = $page.ClientIP
+        JsVersion            = $page.JsVersion
+        AccountSuffix        = $page.AccountSuffix
+        LoginMethod          = $page.LoginMethod
+        AccountPrefixEnabled = $page.AccountPrefixEnabled
+        NoFilterAccAndPwd    = $page.NoFilterAccAndPwd
+        EnableR3             = $page.EnableR3
+        EnableUuid           = $page.EnableUuid
+        Rcn                  = $page.Rcn
+        SettingsLoaded       = $page.SettingsLoaded
+    }
+
+    $fetchedOk = ($page.HttpCode -eq '200' -and $page.CurlExit -eq 0)
+    if ($fetchedOk) {
+        $script:LastPortalSettings = $fresh
+        Write-PortalCache $fresh
+        return $fresh
+    }
+
+    if ($stale) {
+        Write-Log ('[portal] page fetch failed (http={0} curl={1}), using stale cache' -f $page.HttpCode, $page.CurlExit)
+        return $stale
+    }
+
+    Write-Log ('[portal] page fetch failed (http={0} curl={1}), no cache available' -f $page.HttpCode, $page.CurlExit)
+    $script:LastPortalSettings = $fresh
+    return $fresh
+}
+# --------------------------------------------------------------------------
+# portal login
+# --------------------------------------------------------------------------
+
+function Get-PortalKind {
+    param(
+        [string]$Response,
+        [int]$CurlExit,
+        [string]$ErrorMessage
+    )
+
+    $clean = ''
+    if ($Response) { $clean = $Response.Trim() }
+    $msg = ''
+    if ($clean) {
+        $m = [regex]::Match($clean, '"msg"\s*:\s*"([^"]*)"')
+        if ($m.Success) { $msg = $m.Groups[1].Value }
+    }
+
+    if ($clean -match '"result"\s*:\s*1') { return [pscustomobject]@{ Kind = 'Ok'; Msg = $msg } }
+    if (-not $clean) {
+        if ($CurlExit -ne 0) { return [pscustomobject]@{ Kind = 'ConnFail'; Msg = $ErrorMessage } }
+        return [pscustomobject]@{ Kind = 'Fail'; Msg = '' }
+    }
+
+    # "not in service hours"
+    if ($msg -match '\u4e0d\u5728\u4e0a\u7f51\u65f6\u6bb5') { return [pscustomobject]@{ Kind = 'Closed'; Msg = $msg } }
+
+    # account / password / carrier problems - stop after 3 to avoid portal limits
+    if ($msg -match '\u5bc6\u7801\u9519\u8bef|\u8d26\u53f7|\u8fd0\u8425\u5546|\u8ba4\u8bc1\u51fa\u73b0\u5f02\u5e38|\u7528\u6237\u4e0d\u5b58\u5728|\u5df2\u6b20\u8d39') {
+        return [pscustomobject]@{ Kind = 'ConfigError'; Msg = $msg }
+    }
+
+    # AC / radius side problems
+    if ($msg -match 'AC999|Radius|\u8d85\u65f6') { return [pscustomobject]@{ Kind = 'AcError'; Msg = $msg } }
+
+    return [pscustomobject]@{ Kind = 'Fail'; Msg = $msg }
+}
 
 function Invoke-PortalLogin {
-    $page       = Get-PortalPage
-    $clientIp   = $page.ClientIP
+    param(
+        [string]$ClientIPHint = '',
+        [switch]$ForceRefresh
+    )
+
+    $settings = Get-PortalSettings -Force:$ForceRefresh
     $portalHost = Get-PortalHost
     $portalPort = Get-PortalPort
-    $script:LastPortalMessage = ''
-    if (-not $clientIp) { $clientIp = Get-LocalIP }
+
+    # the live interface address wins; the portal page value is only a fallback
+    $clientIp = [string]$ClientIPHint
+    if ([string]::IsNullOrWhiteSpace($clientIp)) { $clientIp = [string]$settings.ClientIP }
+    if ([string]::IsNullOrWhiteSpace($clientIp)) { $clientIp = Get-LocalIPFallback }
+
     $version = Get-Random -Minimum 1000 -Maximum 10000
-    $uuid = if ($page.EnableUuid -eq 1) { [guid]::NewGuid().ToString() } else { '' }
+    $uuid = if ($settings.EnableUuid -eq 1) { [guid]::NewGuid().ToString() } else { '' }
     $userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0'
-    $effectiveSuffix = if ($null -eq $page.AccountSuffix) { [string]$Config.AccountSuffix } else { [string]$page.AccountSuffix }
-    $accountValue = Get-Account $effectiveSuffix $page.AccountPrefixEnabled
-    if ($page.NoFilterAccAndPwd -eq 1) {
+
+    $effectiveSuffix = if ([string]::IsNullOrEmpty([string]$settings.AccountSuffix)) {
+        [string](Get-Cfg 'AccountSuffix' '')
+    } else {
+        [string]$settings.AccountSuffix
+    }
+    $accountValue = Get-Account $effectiveSuffix ([bool]$settings.AccountPrefixEnabled)
+    if ($settings.NoFilterAccAndPwd -eq 1) {
         $accountValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($accountValue))
     }
-    $passwordValue = $Config.Password
-    if ($page.NoFilterAccAndPwd -eq 1) {
+    $passwordValue = [string]$Config.Password
+    if ($settings.NoFilterAccAndPwd -eq 1) {
         $passwordValue = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($passwordValue))
     }
-    Write-Log ('portal request: GET https://{0}:{1}/eportal/portal/login page_http={2} page_curl={3} settings_loaded={4} js_version={5} configured_suffix="{6}" server_suffix="{7}" login_method={8}' -f $portalHost, $portalPort, $page.HttpCode, $page.CurlExit, $page.SettingsLoaded, $page.JsVersion, $Config.AccountSuffix, $effectiveSuffix, $page.LoginMethod)
 
-    $tmp = Join-Path $env:TEMP ('login-' + [guid]::NewGuid().ToString('N') + '.json')
-    $err = Join-Path $env:TEMP ('login-' + [guid]::NewGuid().ToString('N') + '.err')
+    Write-Log ('[portal] request ip={0} js={1} suffix="{2}" method={3} cached={4}' -f $clientIp, $settings.JsVersion, $effectiveSuffix, $settings.LoginMethod, (-not $ForceRefresh))
+
+    $tmp        = Join-Path $env:TEMP ('login-' + [guid]::NewGuid().ToString('N') + '.json')
+    $err        = Join-Path $env:TEMP ('login-' + [guid]::NewGuid().ToString('N') + '.err')
     $curlConfig = Join-Path $env:TEMP ('login-' + [guid]::NewGuid().ToString('N') + '.cfg')
     $curlOutputPath = $tmp.Replace('\', '/')
-    $curlErrorPath = $err.Replace('\', '/')
+    $curlErrorPath  = $err.Replace('\', '/')
+
+    $connectTimeout = [int](Get-Cfg 'LoginConnectTimeout' 3)
+    $maxTime        = [int](Get-Cfg 'LoginMaxTime' 8)
+
     try {
-        # Keep credentials out of the process command line. The temporary config
-        # is written without a BOM for Windows PowerShell 5.1 compatibility.
+        # Credentials are kept out of the process command line: they are passed
+        # through a temporary curl config file written without a BOM.
         $requestConfig = @(
             ('url = "https://{0}:{1}/eportal/portal/login"' -f $portalHost, $portalPort),
             'get',
             'silent',
             'show-error',
             'insecure',
-            'max-time = 15',
+            ('connect-timeout = {0}' -f $connectTimeout),
+            ('max-time = {0}' -f $maxTime),
             ('user-agent = "{0}"' -f (ConvertTo-CurlConfigValue $userAgent)),
             'write-out = "%{http_code}"',
             ('output = "{0}"' -f $curlOutputPath),
             ('stderr = "{0}"' -f $curlErrorPath),
             'data-urlencode = "callback=dr1003"',
-            ('data-urlencode = "login_method={0}"' -f $page.LoginMethod),
-            ('data-urlencode = "is_base64encode={0}"' -f $page.NoFilterAccAndPwd),
+            ('data-urlencode = "login_method={0}"' -f $settings.LoginMethod),
+            ('data-urlencode = "is_base64encode={0}"' -f $settings.NoFilterAccAndPwd),
             ('data-urlencode = "user_account={0}"' -f (ConvertTo-CurlConfigValue $accountValue)),
             ('data-urlencode = "user_password={0}"' -f (ConvertTo-CurlConfigValue $passwordValue)),
             ('data-urlencode = "wlan_user_ip={0}"' -f $clientIp),
@@ -250,12 +801,12 @@ function Invoke-PortalLogin {
             'data-urlencode = "wlan_ac_ip="',
             'data-urlencode = "wlan_ac_name="',
             'data-urlencode = "authex_enable="',
-            ('data-urlencode = "jsVersion={0}"' -f $page.JsVersion),
+            ('data-urlencode = "jsVersion={0}"' -f $settings.JsVersion),
             ('data-urlencode = "user_agent={0}"' -f (ConvertTo-CurlConfigValue $userAgent)),
             'data-urlencode = "terminal_type=1"',
-            ('data-urlencode = "enable_r3={0}"' -f $page.EnableR3),
+            ('data-urlencode = "enable_r3={0}"' -f $settings.EnableR3),
             'data-urlencode = "mac_type=0"',
-            ('data-urlencode = "rcn={0}"' -f (ConvertTo-CurlConfigValue $page.Rcn)),
+            ('data-urlencode = "rcn={0}"' -f (ConvertTo-CurlConfigValue ([string]$settings.Rcn))),
             'data-urlencode = "operate=portal_login"',
             'data-urlencode = "business_type=0"',
             ('data-urlencode = "uuid={0}"' -f $uuid),
@@ -264,51 +815,106 @@ function Invoke-PortalLogin {
         )
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllLines($curlConfig, [string[]]$requestConfig, $utf8NoBom)
+
         $httpCode = (& curl.exe --config $curlConfig | Out-String).Trim()
         $curlExit = $LASTEXITCODE
+
         $resp = ''
-        if (Test-Path $tmp -PathType Leaf) {
-            $resp = Get-Content -Path $tmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            $resp = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($null -eq $resp) { $resp = '' }
         }
+
         $curlError = ''
-        if (Test-Path $err -PathType Leaf) {
-            $curlErrorText = Get-Content -Path $err -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $err -PathType Leaf) {
+            $curlErrorText = Get-Content -LiteralPath $err -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($null -ne $curlErrorText) { $curlError = $curlErrorText.Trim() }
         }
-        Write-Log ('portal result: http={0} curl={1}' -f $httpCode, $curlExit)
-        if ($curlError) { Write-Log ('curl error: ' + (Protect-Secret $curlError)) }
-        if ($DebugMode -and $resp) { Write-Log ('portal response: ' + (Protect-Secret $resp)) }
-        if ($resp -match '"result"\s*:\s*1') { return $true }
-        if ($resp.Trim().Length -gt 0) {
-            $cleanResponse = Protect-Secret $resp.Trim()
-            $m = [regex]::Match($cleanResponse, '"msg"\s*:\s*"([^"]+)"')
-            if ($m.Success) { $script:LastPortalMessage = $m.Groups[1].Value }
-            Write-Log ('portal returned: ' + $cleanResponse)
+
+        Write-Log ('[portal] result http={0} curl={1}' -f $httpCode, $curlExit)
+
+        $clean = ''
+        if ($resp) { $clean = (Protect-Secret $resp.Trim()) }
+        $kind = Get-PortalKind -Response $clean -CurlExit $curlExit -ErrorMessage (Protect-Secret $curlError)
+
+        if ($DebugMode -and $clean) { Write-Log ('[portal] response: ' + $clean) }
+        if ($kind.Kind -ne 'Ok' -and $clean) { Write-Log ('[portal] returned: ' + $clean) }
+        if ($kind.Kind -eq 'ConnFail' -and $curlError) { Write-Log ('[portal] curl error: ' + (Protect-Secret $curlError)) }
+
+        $script:LastPortalMessage = [string]$kind.Msg
+        $script:LastPortalKind    = [string]$kind.Kind
+
+        return [pscustomobject]@{
+            Kind     = $kind.Kind
+            Msg      = $kind.Msg
+            HttpCode = $httpCode
+            CurlExit = $curlExit
         }
     } catch {
-        Write-Log ('portal login exception: ' + (Protect-Secret $_.Exception.Message))
+        Write-Log ('[portal] exception: ' + (Protect-Secret $_.Exception.Message))
+        return [pscustomobject]@{ Kind = 'Fail'; Msg = ''; HttpCode = ''; CurlExit = -1 }
     } finally {
-        if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $err) { Remove-Item $err -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $curlConfig) { Remove-Item $curlConfig -Force -ErrorAction SilentlyContinue }
+        foreach ($f in @($tmp, $err, $curlConfig)) {
+            if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        }
     }
-    return $false
 }
 
-if (-not (Test-Path $ConfigPath)) {
-    throw "config.ps1 not found. Run install.bat first."
+function Get-LocalIPFallback {
+    $iface = Resolve-WlanInterface
+    if (-not $iface) { return '' }
+    try {
+        $v4 = @($iface.GetIPProperties().UnicastAddresses | Where-Object {
+            $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+            $_.Address.IPAddressToString -notlike '169.254.*'
+        })
+        if ($v4.Count -gt 0) { return $v4[0].Address.IPAddressToString }
+    } catch { }
+    return ''
 }
+
+function Wait-Online([int]$TimeoutSec = 20) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $ok = $false
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        Start-Sleep -Seconds 2
+        if (Test-HttpInternet 3) { $ok = $true; break }
+    }
+    $sw.Stop()
+    return [pscustomobject]@{ Online = $ok; Elapsed = $sw.Elapsed }
+}
+
+function Test-PortalWindow([string]$Message) {
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $null }
+    $m = [regex]::Match($Message, '(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})')
+    if (-not $m.Success) { return $null }
+    $endHour   = [int]$m.Groups[3].Value
+    $endMinute = [int]$m.Groups[4].Value
+    if ($endHour -gt 23 -or $endMinute -gt 59) { return $null }
+    $now = Get-Date
+    $end = $now.Date.AddHours($endHour).AddMinutes($endMinute)
+    if ($end -le $now) { $end = $end.AddDays(1) }
+    $jitter = Get-Random -Minimum 0 -Maximum 61
+    return $end.AddSeconds(5 + $jitter)
+}
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    throw 'config.ps1 not found. Run install.bat first.'
+}
+
 . $ConfigPath
 
 foreach ($requiredKey in @('Username', 'Password', 'SSID', 'WlanIface')) {
     if (-not $Config.ContainsKey($requiredKey) -or [string]::IsNullOrWhiteSpace([string]$Config[$requiredKey])) {
-        throw "config.ps1 is missing a required value: $requiredKey"
+        throw ('config.ps1 is missing a required value: ' + $requiredKey)
     }
 }
 
 if ($ProbeOnly) {
-    $page = Get-PortalPage
+    $page = Get-PortalPage -TimeoutSec ([int](Get-Cfg 'PageMaxTime' 6))
     $port = Get-PortalPort
     $serverSuffix = if ($null -eq $page.AccountSuffix) { '<unknown>' } else { [string]$page.AccountSuffix }
     Write-Log ('portal probe: host={0} port={1} page_http={2} page_curl={3} client_ip={4} js_version={5} configured_suffix="{6}" server_suffix="{7}" login_method={8} account_prefix={9}' -f (Get-PortalHost), $port, $page.HttpCode, $page.CurlExit, $page.ClientIP, $page.JsVersion, $Config.AccountSuffix, $serverSuffix, $page.LoginMethod, $page.AccountPrefixEnabled)
@@ -328,67 +934,164 @@ if (-not $createdNew) {
 }
 
 try {
+    Rotate-Log
     Write-Log ('keepalive started, version={0}' -f $script:KeepAliveVersion)
-    $nextDelay = 30
-    $exitCode = 0
+
+    $exitCode     = 0
+    $lastState    = 'Unknown'
+    $offlineSince = $null
+    $lastCause    = ''
+    $nextDelay    = 10
+    $lastIterAt   = Get-Date
+    $alerted      = $false
+    $stableCount  = 0
 
     while ($true) {
         try {
-            if ((Test-Internet) -and -not $ForceLogin) {
-                $script:FailCount = 0
+            $now    = Get-Date
+            $gapSec = [int](($now - $lastIterAt).TotalSeconds)
+
+            # resume from sleep / hibernate: re-check immediately
+            if ($gapSec -gt [Math]::Max(3 * $nextDelay, 90)) {
+                Write-Log ('[loop] resume detected gap={0}s' -f $gapSec)
+                $nextDelay = 5
+                $alerted   = $false
+            }
+            $lastIterAt = $now
+
+            Rotate-Log
+
+            $snap = Get-NetSnapshot
+            if ($ForceLogin -and $snap.State -eq 'Online') {
+                $snap.State = 'NeedsLogin'
+                $snap.Detail = 'forced'
+            }
+
+            # ---------------- online ----------------
+            if ($snap.State -eq 'Online') {
+                if ($offlineSince) {
+                    Write-Log ('[metric] down_duration={0} cause={1}' -f (Format-Duration ($now - $offlineSince)), $lastCause)
+                    $offlineSince = $null
+                }
+                if ($lastState -ne 'Online') { Write-Log ('[state] {0} -> Online' -f $lastState) }
+                $lastState = 'Online'
+                $script:FailCount           = 0
+                $script:AuthConfigFailCount = 0
+                $alerted     = $false
+                $stableCount++
+
                 if ($Once) { break }
-                Start-Sleep -Seconds 60
+                $nextDelay = if ($stableCount -ge 10) {
+                    [int](Get-Cfg 'IdleStableSeconds' 120)
+                } else {
+                    [int](Get-Cfg 'IdleSeconds' 60)
+                }
+                Start-Sleep -Seconds $nextDelay
                 continue
             }
 
-            $wired = Test-WiredUp
-            $checkLabel = if ($ForceLogin) { 'forced login check requested' } else { 'offline detected' }
-            Write-Log ('{0} (wiredUp={1})' -f $checkLabel, $wired)
-
-            if (-not $wired) {
-                $wifi = Get-WifiState
-                if ($wifi.State -ne 'connected' -or $wifi.SSID -ne $Config.SSID) {
-                    Ensure-Wifi | Out-Null
-                }
+            # ---------------- portal closed (23:30-06:00) ----------------
+            if ($snap.State -eq 'PortalClosed') {
+                $wait = [int][Math]::Ceiling(($script:PortalClosedUntil - (Get-Date)).TotalSeconds)
+                if ($wait -lt 5) { $wait = 5 }
+                Write-Log ('[loop] portal closed, sleeping {0}s' -f $wait)
+                if ($Once) { break }
+                Start-Sleep -Seconds $wait
+                $lastIterAt = Get-Date
+                $script:PortalClosedUntil = $null
+                $nextDelay = 5
+                continue
             }
 
-            if ($ForceLogin -or -not (Test-Internet)) {
-                $ok = Invoke-PortalLogin
-                Start-Sleep -Seconds 5
-                $online = Test-Internet
-                Write-Log ('portal login attempted, ok={0}, online={1}' -f $ok, $online)
+            # ---------------- state transition ----------------
+            if ($snap.State -ne $lastState) {
+                if (-not $offlineSince) {
+                    $offlineSince = $now
+                    $lastCause    = $snap.State
+                }
+                $script:FailCount           = 0
+                $script:AuthConfigFailCount = 0
+                $alerted     = $false
+                $stableCount = 0
+                Write-Log ('[state] {0} -> {1} ssid="{2}" sig={3} ip={4} gw={5} portal={6} dur={7}ms' -f $lastState, $snap.State, $snap.Ssid, $snap.Signal, $snap.IP, $snap.Gateway, $snap.PortalReachable, $snap.DurationMs)
+                $lastState = $snap.State
+            } elseif ($snap.Detail -and $DebugMode) {
+                Write-Log ('[state] {0} detail={1}' -f $snap.State, $snap.Detail)
+            }
 
-                if (-not $online) {
-                    $script:FailCount++
-                    if ($script:LastPortalMessage -match '\u8ba4\u8bc1\u51fa\u73b0\u5f02\u5e38|\u5bc6\u7801\u9519\u8bef|\u8d26\u53f7|\u8fd0\u8425\u5546') {
-                        $script:AuthConfigFailCount++
-                        Write-Log ('authentication configuration failure {0}: {1}' -f $script:AuthConfigFailCount, $script:LastPortalMessage)
-                        if ($script:AuthConfigFailCount -ge 3) {
-                            Write-Log 'authentication configuration failed 3 times, stopping to avoid triggering Portal limits'
-                            $exitCode = 3
-                            break
+            # ---------------- single decision point ----------------
+            $script:FailCount++
+            $stop = $false
+
+            switch ($snap.State) {
+                'NoAdapter'    { }
+                'LinkDown'     { [void](Invoke-WifiRepair -Level Connect) }
+                'SsidMismatch' { [void](Invoke-WifiRepair -Level Connect) }
+                'NoIP'         { [void](Invoke-WifiRepair -Level Renew) }
+                'NoGateway'    { [void](Invoke-WifiRepair -Level Renew) }
+                'PortalDown'   { }
+                default {
+                    $forceRefresh = @('Fail', 'AcError', 'ConnFail') -contains $script:LastPortalKind
+                    $login = Invoke-PortalLogin -ClientIPHint $snap.IP -ForceRefresh:$forceRefresh
+
+                    switch ($login.Kind) {
+                        'Ok' { $script:AuthConfigFailCount = 0 }
+                        'Closed' {
+                            $until = Test-PortalWindow $login.Msg
+                            if ($until) {
+                                $script:PortalClosedUntil = $until
+                                Write-Log ('[loop] portal closed until {0:yyyy-MM-dd HH:mm:ss}' -f $until)
+                            } else {
+                                Write-Log '[loop] portal closed but window not parsed, using backoff'
+                            }
                         }
-                    } else {
-                        $script:AuthConfigFailCount = 0
+                        'ConfigError' {
+                            $script:AuthConfigFailCount++
+                            Write-Log ('[auth] configuration failure {0}: {1}' -f $script:AuthConfigFailCount, $script:LastPortalMessage)
+                            if ($script:AuthConfigFailCount -ge 3) {
+                                Write-Log '[auth] stopping after 3 configuration failures to avoid portal limits'
+                                $exitCode = 3
+                                $stop = $true
+                            }
+                        }
+                        default { $script:AuthConfigFailCount = 0 }
                     }
-                    $nextDelay = [Math]::Min(300, 30 * [Math]::Pow(2, [Math]::Min($script:FailCount, 4)))
-                    if ($Once) {
-                        Write-Log 'single login attempt failed'
-                    } else {
-                        Write-Log ('login retry in {0}s (consecutive failures: {1})' -f $nextDelay, $script:FailCount)
+
+                    if (-not $stop -and $login.Kind -ne 'Closed') {
+                        $wait = Wait-Online -TimeoutSec ([int](Get-Cfg 'LoginWaitSeconds' 20))
+                        Write-Log ('[portal] login kind={0} online={1} dur={2}' -f $login.Kind, $wait.Online, (Format-Duration $wait.Elapsed))
+                        if ($wait.Online) {
+                            $script:FailCount         = 0
+                            $script:PortalClosedUntil = $null
+                            $script:HaveLoggedIn      = $true
+                        }
                     }
-                } else {
-                    $script:FailCount = 0
-                    $script:AuthConfigFailCount = 0
-                    $nextDelay = 30
                 }
             }
+
+            if ($stop) { break }
+
+            # ---------------- persistent link failure alert ----------------
+            $alertMinutes = [int](Get-Cfg 'LinkDownAlertMinutes' 10)
+            if (-not $alerted -and $offlineSince -and ($now - $offlineSince).TotalMinutes -ge $alertMinutes) {
+                if ($snap.State -in @('NoAdapter', 'LinkDown', 'SsidMismatch', 'NoIP', 'NoGateway')) {
+                    Write-Log ('[alert] wifi not usable for {0} (state={1} fails={2}); this looks like a driver or AP level problem the script cannot repair, see README' -f (Format-Duration ($now - $offlineSince)), $snap.State, $script:FailCount)
+                    $alerted = $true
+                }
+            }
+
+            if ($Once) { break }
+
+            $nextDelay = Get-NextDelay $snap.State $script:FailCount
+            $downText  = '-'
+            if ($offlineSince) { $downText = Format-Duration ($now - $offlineSince) }
+            Write-Log ('[loop] retry in {0}s state={1} fail={2} down={3}' -f $nextDelay, $snap.State, $script:FailCount, $downText)
+            Start-Sleep -Seconds $nextDelay
         } catch {
             Write-Log ('error: ' + (Protect-Secret $_.Exception.Message))
+            if ($Once) { break }
+            Start-Sleep -Seconds 30
         }
-
-        if ($Once) { break }
-        Start-Sleep -Seconds $nextDelay
     }
 } finally {
     try { $mutex.ReleaseMutex() } catch { }
