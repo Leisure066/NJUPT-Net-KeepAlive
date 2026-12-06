@@ -4,7 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo.
-echo NJUPT keepalive 1.3.0 - single test
+echo NJUPT keepalive 1.4.1 - single test
 echo.
 echo Log out from the campus Portal first, then press any key to test once.
 pause >nul
