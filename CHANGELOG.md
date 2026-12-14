@@ -1,5 +1,17 @@
 ﻿# 更新记录
 
+## [1.4.2] - 2026-12-14
+
+### 修复（12-13 夜间到 12-14 早晨连续 12 小时无法联网）
+
+- 进程把 `NetworkInterface` 对象缓存在 `$script:ResolvedIface`。该对象是创建时的快照，
+  `GetIPProperties()` 一直返回启动那一刻的地址；DHCP 租约变化后脚本仍用旧 IP 作为
+  `wlan_user_ip`，Portal 每次都返回「认证操作非本机终端」，日志里 77 次登录请求全部是同一个旧 IP。
+  现在每轮重新调用 `GetAllNetworkInterfaces()`，只缓存接口名。
+- 新增 `[net] WLAN address changed a -> b` 日志，地址变化可追溯。
+- 「认证操作非本机终端」单独识别为 `WrongTerminal`，并立即用 Portal 页面 `v46ip` 重试一次。
+
+
 ## [1.4.1] - 2026-12-06
 
 ### 修复（1.4.0 首次实测暴露的问题）

@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$script:KeepAliveVersion     = '1.4.1'
+$script:KeepAliveVersion     = '1.4.2'
 $script:LogFile              = Join-Path $PSScriptRoot 'keepalive.log'
 $script:PortalCacheFile      = Join-Path $PSScriptRoot 'portal.cache.json'
 $script:FailCount            = 0
@@ -26,7 +26,8 @@ $script:LastPortalMessage    = ''
 $script:LastPortalKind       = ''
 $script:PortalClosedUntil    = $null
 $script:NlmSuspectUntil      = [datetime]::MinValue
-$script:ResolvedIface        = $null
+$script:ResolvedIfaceName    = $null
+$script:LastSeenIP           = ''
 $script:WlanCache            = $null
 $script:WlanCacheAt          = [datetime]::MinValue
 $script:LastPortalSettings   = $null
@@ -171,7 +172,12 @@ function Invoke-Native {
 # --------------------------------------------------------------------------
 
 function Resolve-WlanInterface {
-    if ($script:ResolvedIface) { return $script:ResolvedIface }
+    # NetworkInterface objects are snapshots: GetIPProperties() returns the
+    # addresses that were current when the object was created and hands back
+    # the same cached object for the life of the process. Caching the object
+    # therefore froze the DHCP address the script had at startup, and every
+    # login after a lease change was rejected as "not this terminal".
+    # Re-create the object on every call and cache only the interface name.
     $want = [string](Get-Cfg 'WlanIface' 'WLAN')
     $all = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
 
@@ -187,12 +193,12 @@ function Resolve-WlanInterface {
             Write-Log ('[wifi] configured interface "{0}" not found, falling back to "{1}"' -f $want, $found.Name)
         }
     }
-    $script:ResolvedIface = $found
+    if ($found) { $script:ResolvedIfaceName = $found.Name }
     return $found
 }
 
 function Get-WlanInterfaceName {
-    if ($script:ResolvedIface) { return $script:ResolvedIface.Name }
+    if ($script:ResolvedIfaceName) { return $script:ResolvedIfaceName }
     return [string](Get-Cfg 'WlanIface' 'WLAN')
 }
 
@@ -402,6 +408,10 @@ function Get-NetSnapshot {
         if ($g.Count -gt 0) { $gw = $g[0].Address.IPAddressToString }
     } catch { }
 
+    if ($ip -and $script:LastSeenIP -and $script:LastSeenIP -ne $ip) {
+        Write-Log ('[net] WLAN address changed {0} -> {1}' -f $script:LastSeenIP, $ip)
+    }
+    if ($ip) { $script:LastSeenIP = $ip }
     $snap.IP      = $ip
     $snap.Gateway = $gw
 
@@ -805,6 +815,10 @@ function Get-PortalKind {
     # AC / radius side problems
     if ($msg -match 'AC999|Radius|\u8d85\u65f6') { return [pscustomobject]@{ Kind = 'AcError'; Msg = $msg } }
 
+    # "authentication is not this terminal": stale wlan_user_ip after a DHCP
+    # lease change, or the account is bound to another device
+    if ($msg -match '\u975e\u672c\u673a\u7ec8\u7aef') { return [pscustomobject]@{ Kind = 'WrongTerminal'; Msg = $msg } }
+
     return [pscustomobject]@{ Kind = 'Fail'; Msg = $msg }
 }
 
@@ -818,7 +832,9 @@ function Invoke-PortalLogin {
     $portalHost = Get-PortalHost
     $portalPort = Get-PortalPort
 
-    # the live interface address wins; the portal page value is only a fallback
+    # the live interface address wins (it is re-read on every snapshot); the
+    # portal page value is the fallback when the hint is empty, and the main
+    # loop retries with it when the portal answers "not this terminal"
     $clientIp = [string]$ClientIPHint
     if ([string]::IsNullOrWhiteSpace($clientIp)) { $clientIp = [string]$settings.ClientIP }
     if ([string]::IsNullOrWhiteSpace($clientIp)) { $clientIp = Get-LocalIPFallback }
@@ -1155,6 +1171,10 @@ try {
                         $script:LastLoginAt = $now
                         $forceRefresh = @('Fail', 'AcError', 'ConnFail') -contains $script:LastPortalKind
                         $login = Invoke-PortalLogin -ClientIPHint $snap.IP -ForceRefresh:$forceRefresh
+                        if ($login.Kind -eq 'WrongTerminal') {
+                            Write-Log ('[portal] portal rejected {0} as a different terminal; retrying with the address reported by the portal page' -f $snap.IP)
+                            $login = Invoke-PortalLogin -ClientIPHint '' -ForceRefresh
+                        }
 
                         switch ($login.Kind) {
                             'Ok' { $script:AuthConfigFailCount = 0 }
