@@ -1,5 +1,23 @@
 ﻿# 更新记录
 
+## [1.4.3] - 2026-12-21
+
+### 修复（12-21 11:07–11:34 断网 28 分钟未能自愈）
+
+- `NoGateway` / `PortalDown` 持续 `StuckEscalateSeconds`（默认 60 秒，约 3 轮快照）仍不通时，
+  新增升级动作 `Reconnect`：`netsh wlan disconnect` → 1.5 秒 → `netsh wlan connect`，
+  再轮询 SSID 最多 20 秒。1.4.1 起这两个状态是空分支，12-21 11:07–11:25 整整 19 分钟没做任何动作。
+- `NoIP` 在 `ipconfig /renew` 超时/失败后（fail ≥ 2）下一次直接升级为 `Reconnect`，
+  不再被 600 秒 renew 冷却拖住（12-21 11:26:11 renew 超时后一直等到 11:34 才被手动恢复）。
+- `Reconnect` 退避 60 → 120 → 300 → 600 秒（封顶 10 分钟），回到 Online 后重置；
+  disconnect 后若 Windows 已自动重连则跳过 connect；不 disable/enable 网卡，不 `/release`。
+- `Test-NlmOnline` 改用 CLSID `DCB00C01-570F-4A9B-8D69-199FDBA5723B` 创建 NetworkListManager：
+  原 `New-Object -ComObject NetworkListManager` 因 ProgID 未注册必抛 80040154，
+  导致从 12-14 起每轮都退化成 curl 探测并反复写 `NLM=offline`。
+- `[alert]` 文案更新（不再写 "cannot repair"），并把 `PortalDown` 纳入告警状态。
+- 新增纯函数 `Get-EscalationAction`（状态 + 失败次数 + 离线时长 → 动作），
+  补 10 项离线单测（共 49 项）。
+
 ## [1.4.2] - 2026-12-14
 
 ### 修复（12-13 夜间到 12-14 早晨连续 12 小时无法联网）

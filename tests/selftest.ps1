@@ -96,7 +96,9 @@ Check 'k-other'   (Get-PortalKind 'dr1003({"result":0,"msg":"unknown","ret_code"
 Write-Host 'Test-PortalWindow'
 $w = Test-PortalWindow '目前不在上网时段！(23:30-6:00)'
 Check 'win-hour' ($w.Hour) 6
-Check 'win-min'  ($w.Minute) 0
+# Test-PortalWindow adds 5 + (0..60) seconds of jitter, so 06:00 + jitter
+# can legitimately land in 06:01.
+Check 'win-min'  ([int]$w.Minute -le 1) $true
 Check 'win-future' ($w -gt (Get-Date)) $true
 Check 'win-bad'  ([string](Test-PortalWindow 'no window here')) ''
 
@@ -114,6 +116,18 @@ Check 'wp-tls'      (Get-WebProbeKind -CurlExit 35 -HttpCode 0)  'Tls'
 
 Write-Host 'Get-NextDelay (NoGateway must not trigger renew)'
 Check 'nd-gw' (Get-NextDelay 'NoGateway' 1) 15
+
+Write-Host 'Get-EscalationAction'
+Check 'esc-gw-early' (Get-EscalationAction -State 'NoGateway' -Fail 1 -OfflineSeconds 15) 'None'
+Check 'esc-gw-late'  (Get-EscalationAction -State 'NoGateway' -Fail 3 -OfflineSeconds 60) 'Reconnect'
+Check 'esc-pd-early' (Get-EscalationAction -State 'PortalDown' -Fail 1 -OfflineSeconds 59) 'None'
+Check 'esc-pd-late'  (Get-EscalationAction -State 'PortalDown' -Fail 3 -OfflineSeconds 60) 'Reconnect'
+Check 'esc-noip-1'   (Get-EscalationAction -State 'NoIP' -Fail 1 -OfflineSeconds 300) 'Renew'
+Check 'esc-noip-2'   (Get-EscalationAction -State 'NoIP' -Fail 2 -OfflineSeconds 300) 'Reconnect'
+Check 'esc-login'    (Get-EscalationAction -State 'NeedsLogin' -Fail 9 -OfflineSeconds 900) 'None'
+Check 'esc-online'   (Get-EscalationAction -State 'Online' -Fail 0 -OfflineSeconds 900) 'None'
+Check 'esc-link'     (Get-EscalationAction -State 'LinkDown' -Fail 9 -OfflineSeconds 900) 'None'
+Check 'esc-custom'   (Get-EscalationAction -State 'NoGateway' -Fail 3 -OfflineSeconds 120 -StuckSeconds 120) 'Reconnect'
 
 Write-Host ''
 if ($fail -eq 0) {

@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$script:KeepAliveVersion     = '1.4.2'
+$script:KeepAliveVersion     = '1.4.3'
 $script:LogFile              = Join-Path $PSScriptRoot 'keepalive.log'
 $script:PortalCacheFile      = Join-Path $PSScriptRoot 'portal.cache.json'
 $script:FailCount            = 0
@@ -34,6 +34,8 @@ $script:LastPortalSettings   = $null
 $script:HaveLoggedIn         = $false
 $script:LastConnectAt        = $null
 $script:LastRenewAt          = $null
+$script:LastReconnectAt      = $null
+$script:ReconnectCount       = 0
 $script:LastLoginAt          = $null
 $script:LoginOkStreak        = 0
 
@@ -338,7 +340,11 @@ function Test-NlmOnline {
     if ($ForceHttpProbe) { return $false }
     if ($script:NlmSuspectUntil -and (Get-Date) -lt $script:NlmSuspectUntil) { return $false }
     try {
-        $nlm = New-Object -ComObject NetworkListManager
+        # Instantiate by CLSID: the "NetworkListManager" ProgID is not
+        # registered on every machine, which made this always throw and
+        # silently return $false (log: "NLM=offline" for days).
+        $nlmType = [Type]::GetTypeFromCLSID([Guid]'DCB00C01-570F-4A9B-8D69-199FDBA5723B')
+        $nlm = [Activator]::CreateInstance($nlmType)
         $v = $nlm.IsConnectedToInternet
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($nlm)
         return [bool]$v
@@ -512,11 +518,30 @@ function Get-NextDelay([string]$State, [int]$Fail) {
 }
 
 # --------------------------------------------------------------------------
+# escalation: when does a stuck state earn a wifi disconnect/connect cycle
+# --------------------------------------------------------------------------
+
+function Get-EscalationAction {
+    param(
+        [string]$State,
+        [int]$Fail = 0,
+        [double]$OfflineSeconds = 0,
+        [double]$StuckSeconds = 60
+    )
+    switch ($State) {
+        'NoGateway'  { if ($OfflineSeconds -ge $StuckSeconds) { return 'Reconnect' }; return 'None' }
+        'PortalDown' { if ($OfflineSeconds -ge $StuckSeconds) { return 'Reconnect' }; return 'None' }
+        'NoIP'       { if ($Fail -ge 2) { return 'Reconnect' }; return 'Renew' }
+        default      { return 'None' }
+    }
+}
+
+# --------------------------------------------------------------------------
 # wifi repair: only non-disruptive actions (no adapter disable/enable)
 # --------------------------------------------------------------------------
 
 function Invoke-WifiRepair {
-    param([ValidateSet('Connect', 'Renew')][string]$Level)
+    param([ValidateSet('Connect', 'Renew', 'Reconnect')][string]$Level)
 
     $ssid      = [string]$Config.SSID
     $ifaceName = Get-WlanInterfaceName
@@ -554,6 +579,53 @@ function Invoke-WifiRepair {
         }
         $ok = [bool]($after.Ok -and $after.Ssid -eq $ssid)
         Write-Log ('[wifi] R1 result ssid="{0}" signal={1} ok={2}' -f $after.Ssid, $after.Signal, $ok)
+        if ($ok) { $script:HaveLoggedIn = $true }
+        return $ok
+    }
+
+    if ($Level -eq 'Reconnect') {
+        # Escalation for a stuck association: the link is still up but nothing
+        # behind the AP answers (HTTP probes fail, portal TCP fails, gateway
+        # ping fails, DHCP goes 0x79). Same as a user disconnecting and
+        # connecting again from the Wi-Fi flyout.
+        $seq      = @(60, 120, 300, 600)
+        $cooldown = [int](Get-Seq $seq $script:ReconnectCount)
+        if ($script:LastReconnectAt) {
+            $left = $cooldown - ($now - $script:LastReconnectAt).TotalSeconds
+            if ($left -gt 0) {
+                Write-Log ('[wifi] reconnect skipped, cooldown {0}s left' -f [int]$left)
+                return $false
+            }
+        }
+        $script:LastReconnectAt = $now
+        $script:ReconnectCount++
+        $script:LastConnectAt   = $now
+
+        $r0 = Invoke-Native -FilePath 'netsh.exe' -RawArguments ('wlan disconnect interface="{0}"' -f $ifaceName) -TimeoutSec 8
+        Write-Log ('[wifi] R3 disconnect exit={0} dur={1}ms' -f $r0.ExitCode, $r0.DurationMs)
+        Start-Sleep -Milliseconds 1500
+
+        # Windows may auto-reconnect the saved profile by itself.
+        $after = Get-WlanInfo -NoCache
+        if ($after.Ok -and $after.Ssid -eq $ssid) {
+            Write-Log ('[wifi] R3 auto-reconnected ssid="{0}" attempt={1}' -f $after.Ssid, $script:ReconnectCount)
+            $script:HaveLoggedIn = $true
+            return $true
+        }
+
+        $r1 = Invoke-Native -FilePath 'netsh.exe' -RawArguments ('wlan connect name="{0}" interface="{1}"' -f $ssid, $ifaceName) -TimeoutSec 10
+        $outText = ''
+        if ($r1.StdOut) { $outText = ($r1.StdOut -replace '\s+', ' ').Trim() }
+        if ($r1.StdErr) { $outText = ($outText + ' ' + ($r1.StdErr -replace '\s+', ' ')).Trim() }
+        Write-Log ('[wifi] R3 connect exit={0} timeout={1} dur={2}ms out="{3}"' -f $r1.ExitCode, $r1.TimedOut, $r1.DurationMs, (Protect-Secret $outText))
+
+        for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Seconds 2
+            $after = Get-WlanInfo -NoCache
+            if ($after.Ok -and $after.Ssid -eq $ssid) { break }
+        }
+        $ok = [bool]($after.Ok -and $after.Ssid -eq $ssid)
+        Write-Log ('[wifi] R3 result ssid="{0}" ok={1} attempt={2}' -f $after.Ssid, $ok, $script:ReconnectCount)
         if ($ok) { $script:HaveLoggedIn = $true }
         return $ok
     }
@@ -1072,6 +1144,7 @@ try {
                 $script:FailCount           = 0
                 $script:AuthConfigFailCount = 0
                 $script:LoginOkStreak       = 0
+                $script:ReconnectCount      = 0
                 $alerted     = $false
                 $stableCount++
 
@@ -1138,6 +1211,11 @@ try {
                 }
             }
 
+            $offlineSec = 0.0
+            if ($offlineSince) { $offlineSec = ($now - $offlineSince).TotalSeconds }
+            $escAction = Get-EscalationAction -State $snap.State -Fail $script:FailCount -OfflineSeconds $offlineSec -StuckSeconds ([double](Get-Cfg 'StuckEscalateSeconds' 60))
+            $reconnectedOk = $false
+
             switch ($snap.State) {
                 'NoAdapter' { }
                 'LinkDown' {
@@ -1150,12 +1228,36 @@ try {
                 }
                 'NoIP' {
                     if ($NoRepair) { Write-Log '[dry] would renew DHCP lease (no ip)' }
+                    elseif ($escAction -eq 'Reconnect') {
+                        Write-Log '[wifi] still no IP after renew, escalating to reconnect'
+                        $reconnectedOk = Invoke-WifiRepair -Level Reconnect
+                    }
                     else { [void](Invoke-WifiRepair -Level Renew) }
                 }
-                # NoGateway is a label only. Campus gateways often drop ICMP, and
-                # renewing the lease here is what broke a working connection in 1.4.0.
-                'NoGateway'  { }
-                'PortalDown' { }
+                # NoGateway / PortalDown: the link is associated, but nothing
+                # behind the AP answers. Campus gateways often drop ICMP, so
+                # never act on a single snapshot: wait StuckEscalateSeconds
+                # (60 s by default, several failed snapshots) and only then
+                # do what a user would do: disconnect and connect the Wi-Fi.
+                # Still no ipconfig /renew here (it broke a working link in 1.4.0).
+                'NoGateway' {
+                    if ($escAction -eq 'Reconnect') {
+                        if ($NoRepair) { Write-Log '[dry] would reconnect wifi (no gateway)' }
+                        else {
+                            Write-Log '[wifi] no gateway for a while, escalating to reconnect'
+                            $reconnectedOk = Invoke-WifiRepair -Level Reconnect
+                        }
+                    }
+                }
+                'PortalDown' {
+                    if ($escAction -eq 'Reconnect') {
+                        if ($NoRepair) { Write-Log '[dry] would reconnect wifi (portal unreachable)' }
+                        else {
+                            Write-Log '[wifi] portal unreachable for a while, escalating to reconnect'
+                            $reconnectedOk = Invoke-WifiRepair -Level Reconnect
+                        }
+                    }
+                }
                 default {
                     $cooldown = [int](Get-Cfg 'LoginCooldownSeconds' 600)
                     $left = 0
@@ -1216,13 +1318,20 @@ try {
                 }
             }
 
+            if ($reconnectedOk) {
+                # Association is back; give DHCP a moment, then re-check soon.
+                $lastIterAt = Get-Date
+                Start-Sleep -Seconds 5
+                continue
+            }
+
             if ($stop) { break }
 
             # ---------------- persistent link failure alert ----------------
             $alertMinutes = [int](Get-Cfg 'LinkDownAlertMinutes' 10)
             if (-not $alerted -and $offlineSince -and ($now - $offlineSince).TotalMinutes -ge $alertMinutes) {
-                if ($snap.State -in @('NoAdapter', 'LinkDown', 'SsidMismatch', 'NoIP', 'NoGateway')) {
-                    Write-Log ('[alert] wifi not usable for {0} (state={1} fails={2}); this looks like a driver or AP level problem the script cannot repair, see README' -f (Format-Duration ($now - $offlineSince)), $snap.State, $script:FailCount)
+                if ($snap.State -in @('NoAdapter', 'LinkDown', 'SsidMismatch', 'NoIP', 'NoGateway', 'PortalDown')) {
+                    Write-Log ('[alert] wifi not usable for {0} (state={1} fails={2}); still retrying with backoff (auto reconnect included), see README' -f (Format-Duration ($now - $offlineSince)), $snap.State, $script:FailCount)
                     $alerted = $true
                 }
             }

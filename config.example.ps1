@@ -17,6 +17,7 @@ $Config = @{
     # LoginCooldownSeconds  = 600    # min gap between two portal logins
     # ConnectCooldownSeconds= 60     # min gap between two "netsh wlan connect"
     # RenewCooldownSeconds  = 600    # min gap between two "ipconfig /renew"
+    # StuckEscalateSeconds  = 60     # NoGateway/PortalDown must last this long before a wifi reconnect
     # PageMaxTime           = 6      # portal page fetch timeout, seconds
     # PortalCacheMinutes    = 30     # portal settings cache TTL, minutes
     # IdleSeconds           = 60     # poll interval while online
