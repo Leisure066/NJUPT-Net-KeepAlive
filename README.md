@@ -1,6 +1,6 @@
 ﻿# NJUPT-net-KeepAlive
 
-当前版本：**1.4.2**
+当前版本：**1.4.3**
 
 南京邮电大学（NJUPT）校园网 **后台保活 + 断网自动重连** 的轻量 PowerShell 方案。
 
@@ -27,8 +27,9 @@
 
 已在南邮校园网实测通过：
 
-- 有线 + `NJUPT-CMCC`（`@cmcc`）
 - 无线 + `NJUPT-CMCC`（`@cmcc`）
+
+1.4.x 只按无线网卡工作（`WlanIface` / 802.11 接口），没有单独的“有线认证”分支。
 
 以下按 Drcom 通用规则实现，但**未在真实账号上验证**：
 
@@ -42,7 +43,7 @@
 
 - Windows 10/11，常开机器
 - 校园网是 Drcom Web Portal 认证
-- 有线 / 无线都需要自动重新认证
+- 无线（`WlanIface` 指定的网卡）需要自动重新认证
 - 希望远程桌面、远程控制软件在断网后能自动恢复
 
 不适用：
@@ -69,11 +70,17 @@
   Online            已经在网，不动
   PortalClosed      23:30–06:00，睡到 06:00 前后
   LinkDown / 换网   netsh connect（60 秒内最多一次）
-  NoIP              ipconfig /renew（10 分钟内最多一次）
-  NoGateway         只记录，不动网络（校园网关常屏蔽 ICMP）
-  PortalDown        Portal 服务器不可达，只重试，不碰网卡
+  NoIP              先 ipconfig /renew（10 分钟内最多一次）；仍无 IP 则升级为重连
+  NoGateway         先观察 60 秒（多轮快照），仍不通则「断开 → 重连 WiFi」
+  PortalDown        先观察 60 秒，仍不通则「断开 → 重连 WiFi」
   NeedsLogin        连续两次探测都失败，才抓 Portal 配置并登录
 ```
+
+`NoGateway` / `PortalDown` / `NoIP` 的「重连」= `netsh wlan disconnect` →
+1.5 秒 → `netsh wlan connect`，只用于「关联还在、但 AP 后面没有任何响应」的卡死状态
+（HTTPS 探测、Portal TCP、网关 ICMP 全部失败并持续 `StuckEscalateSeconds`）。
+重连自带退避 60 → 120 → 300 → 600 秒（封顶 10 分钟），回到 Online 后重置；
+不 disable/enable 网卡、不 `/release`。每次重连写 `[wifi] R3 ...` 日志。
 
 Portal 页面（`a79.htm` / `a59.js` / `loadConfig`）的结果会缓存 30 分钟，
 只有缓存过期或认证失败时才会重新抓取；链路不通时根本不会去抓。
@@ -111,9 +118,11 @@ Get-Content .\keepalive.log -Tail 30
 断网状态下应看到：
 
 ```
-offline detected (wiredUp=True)
-portal response: dr1003({"result":1,"msg":"Portal协议认证成功！"})
-portal login attempted, ok=True, online=True
+06:00:31 [portal] request ip=10.163.159.4 js=4.5.1 suffix="@cmcc" method=1 cached=True
+06:00:33 [portal] result http=200 curl=0
+06:00:34 [portal] login kind=Ok online=True dur=2s
+06:00:34 [dns] flushdns exit=0 dur=133ms
+06:00:49 [state] NeedsLogin -> Online
 ```
 
 也可以手动跑单次调试：
@@ -154,7 +163,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `AccountSuffix` | Portal 页面显示的运营商后缀 | `@cmcc` |
 | `SSID` | 校园 WiFi 名称 | `NJUPT-CMCC` |
 | `WlanIface` | 无线网卡名 | `WLAN` |
-| `PortalHost` | 认证页域名 | `p.njupt.edu.cn` |
+| `PortalHost` | 认证页域名（保留字段，install.ps1 会写入；脚本实际用 `PortalIP` 拼 URL，不读取此项） | `p.njupt.edu.cn` |
 | `PortalIP` | 认证服务器 IP（**关键**） | `10.10.244.11` |
 | `PortalPort` | eportal 端口 | `802` |
 
@@ -162,7 +171,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `ProbeTimeoutMs` | `1000` | ICMP / TCP 探测超时（毫秒） |
 | `LoginConnectTimeout` | `3` | 登录请求的连接超时（秒） |
 | `LoginMaxTime` | `8` | 登录请求总超时（秒） |
 | `LoginWaitSeconds` | `20` | 登录后等待联网的时长（秒） |
@@ -175,6 +183,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `LoginCooldownSeconds` | `600` | 两次 Portal 登录之间的最小间隔（秒） |
 | `ConnectCooldownSeconds` | `60` | 两次 `netsh wlan connect` 的最小间隔（秒） |
 | `RenewCooldownSeconds` | `600` | 两次 `ipconfig /renew` 的最小间隔（秒） |
+| `StuckEscalateSeconds` | `60` | `NoGateway` / `PortalDown` 持续多久后才断开重连 Wi-Fi（秒） |
 | `LogMaxBytes` | `2097152` | 日志轮转阈值（字节） |
 | `LogKeep` | `3` | 保留的历史日志份数 |
 
@@ -191,14 +200,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 
 ## 链路状态与日志
 
-日志每行以标签开头。`[state]` 只在状态变化时出现，`[loop]` 每分钟最多一行：
+日志每行以标签开头。`[state]` 只在状态变化时出现，`[loop]` 每轮一行：
 
 ```
 18:23:11 [state] Online -> LinkDown ssid="NJUPT-CMCC" sig=- ip=- gw=-
 18:23:11 [wifi] R1 connect exit=0 timeout=False dur=8421ms out="request completed"
 18:23:19 [wifi] R1 result ssid="" signal= ok=False
 18:23:19 [loop] retry in 10s state=LinkDown fail=1 down=8s
-18:40:02 [alert] wifi not usable for 10m (state=LinkDown fails=17); this looks like a driver or AP level problem the script cannot repair, see README
+18:40:02 [alert] wifi not usable for 10m (state=LinkDown fails=17); still retrying with backoff (auto reconnect included), see README
+11:07:00 [state] Online -> NoGateway ssid="NJUPT-CMCC" sig= ip=10.163.159.4 gw=10.163.255.254 portal=False dur=7774ms
+11:09:05 [wifi] no gateway for a while, escalating to reconnect
+11:09:05 [wifi] R3 disconnect exit=0 dur=71ms
+11:09:08 [wifi] R3 connect exit=0 timeout=False dur=95ms out="..."
+11:09:10 [wifi] R3 result ssid="NJUPT-CMCC" ok=True attempt=1
 06:00:05 [state] PortalClosed -> NoIP ip=169.254.11.7
 06:00:09 [wifi] R2 renew exit=0 timeout=False dur=3210ms
 06:00:12 [portal] login kind=Ok online=True dur=1.9s
@@ -213,14 +227,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\portal.ps1 -Once -ForceLog
 | `[portal]` | Portal 请求与返回 |
 | `[loop]` | 本轮结束，下一轮的等待时间 |
 | `[auth]` | 账号 / 密码类配置错误 |
-| `[alert]` | 持续异常且脚本无法自愈 |
+| `[alert]` | 持续异常（脚本仍在退避重试，含自动重连） |
 | `[metric]` | 断网时长与原因的统计行 |
 | `[dns]` | 登录成功后的 `ipconfig /flushdns` |
 | `[dry]` | `-NoRepair` 模式下"本来会做什么" |
 
-出现 `[alert]` 时基本可以判定不是账号问题，而是网卡驱动或 AP 侧问题：
-先看 `netsh wlan show interfaces` 里的信号强度，再考虑更新无线网卡驱动。
-脚本**不会**自动禁用 / 启用网卡，也不会重启 WLAN 服务。
+出现 `[alert]` 时基本可以判定不是账号问题，而是网卡驱动或 AP 侧问题。
+脚本此时会每隔 60 → 120 → 300 → 600 秒尝试一次「断开 → 重连 Wi-Fi」；
+如果这样仍恢复不了，先看 `netsh wlan show interfaces` 里的信号强度，
+再考虑更新无线网卡驱动。脚本**不会**自动禁用 / 启用网卡，也不会重启 WLAN 服务。
 
 排查时可以先跑只读模式，脚本只写日志、不改任何网络状态：
 
